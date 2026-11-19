@@ -155,3 +155,28 @@ const MAX_RTT_ERROR: f32 = 0.2;
 /// extension and an explicit max ACK delay is not configured.
 // Keep in sync with `AckFrequencyConfig::max_ack_delay` documentation
 const MIN_AUTOMATIC_ACK_DELAY: Duration = Duration::from_millis(25);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "ANT-2026-T6MQFRR3"]
+    fn requested_delay_respects_peer_min_ack_delay_above_rtt() {
+        let peer_min_ack_delay = Duration::from_secs(16);
+        let peer_params = TransportParameters {
+            max_ack_delay: VarInt(16_383),
+            min_ack_delay: Some(VarInt(16_000_000)),
+            ..TransportParameters::default()
+        };
+        let state = AckFrequencyState::new(Duration::from_millis(16_383));
+
+        let delay = state.candidate_max_ack_delay(
+            Duration::from_millis(333),
+            &AckFrequencyConfig::default(),
+            &peer_params,
+        );
+
+        assert!(delay >= peer_min_ack_delay);
+    }
+}
