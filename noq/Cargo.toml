@@ -92,7 +92,7 @@ lazy_static = { workspace = true, optional = true }
 sharded-slab = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-socket2 = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 web-time = { workspace = true }
@@ -132,6 +132,10 @@ required-features = ["rustls", "ring"]
 [[example]]
 name = "single_socket"
 required-features = ["rustls", "ring"]
+
+[[example]]
+name = "multi_recv_server"
+required-features = ["rustls", "ring", "runtime-tokio"]
 
 [[example]]
 name = "connection"

@@ -2687,3 +2687,95 @@ async fn same_address_sockets_share_sends() {
     let sockets = (0..4).map(|_| socket.try_clone().unwrap()).collect();
     sends_spread_over(sockets).await;
 }
+
+/// Sockets from `bind_parallel_sockets` share the sends of an endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_sockets() {
+    let _guard = subscribe();
+    let sockets = crate::bind_parallel_sockets(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    sends_spread_over(sockets).await;
+}
+
+/// `Endpoint::server_parallel` serves clients on several sockets of one address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_parallel() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = Endpoint::server_parallel(
+        factory.server_config(),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        NonZeroUsize::new(4).unwrap(),
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    assert_ne!(addr.port(), 0);
+
+    let accept = serve_greetings(server.clone(), 4);
+    for _ in 0..4 {
+        assert_eq!(read_greeting(&factory, addr).await, GREETING);
+    }
+    accept.await.unwrap();
+}
+
+/// A dual-stack `Endpoint::server_parallel` serves IPv4 and IPv6 clients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_parallel_dual_stack() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = Endpoint::server_parallel(
+        factory.server_config(),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        NonZeroUsize::new(3).unwrap(),
+    )
+    .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let probe = crate::bind_parallel_sockets(
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        NonZeroUsize::MIN,
+    )
+    .unwrap();
+    let dual_stack = !socket2::SockRef::from(&probe[0]).only_v6().unwrap();
+
+    let mut addrs = vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)];
+    if dual_stack {
+        addrs.push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    let accept = serve_greetings(server.clone(), addrs.len());
+    for addr in addrs {
+        assert_eq!(read_greeting(&factory, addr).await, GREETING);
+    }
+    accept.await.unwrap();
+}
+
+#[test]
+fn bind_parallel_sockets_shares_the_port() {
+    let count = NonZeroUsize::new(4).unwrap();
+    let sockets =
+        crate::bind_parallel_sockets(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), count)
+            .unwrap();
+    assert_eq!(sockets.len(), 4);
+    let addr = sockets[0].local_addr().unwrap();
+    assert_ne!(addr.port(), 0);
+    for socket in &sockets {
+        assert_eq!(socket.local_addr().unwrap(), addr);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(socket2::SockRef::from(socket).reuse_port().unwrap());
+    }
+}
+
+#[test]
+fn bind_parallel_sockets_dual_stack_on_all() {
+    let sockets = crate::bind_parallel_sockets(
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        NonZeroUsize::new(3).unwrap(),
+    )
+    .unwrap();
+    let only_v6 = |socket| socket2::SockRef::from(socket).only_v6().unwrap();
+    for socket in &sockets {
+        assert_eq!(only_v6(socket), only_v6(&sockets[0]));
+    }
+}

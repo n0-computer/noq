@@ -36,12 +36,8 @@ use proto::{
     EndpointEvent, FourTuple, NetworkChangeHint, ServerConfig,
 };
 use rustc_hash::FxHashMap;
-#[cfg(all(
-    not(wasm_browser),
-    any(feature = "runtime-tokio", feature = "runtime-smol"),
-    any(feature = "aws-lc-rs", feature = "ring"),
-))]
-use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(not(wasm_browser))]
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::sync::{Notify, futures::Notified, mpsc};
 use tracing::{Instrument, Span, debug, trace, warn};
 use udp::{BATCH_SIZE, RecvMeta, is_msg_size_err};
@@ -147,6 +143,47 @@ impl Endpoint {
         )
     }
 
+    /// Helper to construct a server endpoint that receives on `count` sockets in parallel
+    ///
+    /// Binds the sockets with [`bind_parallel_sockets`] and passes each to
+    /// [`Endpoint::new_with_multiple_sockets`], with routes for all destinations it can reach.
+    /// The endpoint receives from each socket in its own task, so on a multi-threaded runtime
+    /// it receives in parallel. Like [`Endpoint::server`], an IPv6 `addr` gives a dual-stack
+    /// endpoint if the system allows it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let config: noq::ServerConfig = unimplemented!();
+    /// let count = std::thread::available_parallelism()?;
+    /// let endpoint = noq::Endpoint::server_parallel(config, "[::]:4433".parse()?, count)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`bind_parallel_sockets`]: crate::bind_parallel_sockets
+    #[cfg(all(
+        not(wasm_browser),
+        any(feature = "runtime-tokio", feature = "runtime-smol"),
+        any(feature = "aws-lc-rs", feature = "ring"), // `EndpointConfig::default()` is only available with these
+    ))]
+    pub fn server_parallel(
+        config: ServerConfig,
+        addr: SocketAddr,
+        count: NonZeroUsize,
+    ) -> io::Result<Self> {
+        let sockets = bind_parallel_sockets(addr, count)?;
+        let routes = default_routes(&sockets[0])?;
+        let runtime =
+            default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
+        let sockets = sockets
+            .into_iter()
+            .map(|socket| Ok((runtime.wrap_udp_socket_next(socket)?, routes.clone())))
+            .collect::<io::Result<Vec<_>>>()?;
+        Self::new_with_multiple_sockets(EndpointConfig::default(), Some(config), sockets, runtime)
+    }
+
     /// Construct an endpoint with arbitrary configuration and socket
     #[cfg(not(wasm_browser))]
     pub fn new(
@@ -195,9 +232,35 @@ impl Endpoint {
     /// returns an error, the endpoint stops receiving from it. It does not stop itself: close
     /// it when it can no longer reach anything.
     ///
+    /// To receive on one address in parallel, pass several sockets bound to it, for example
+    /// from [`bind_parallel_sockets`], each with the same routes. Sockets with the same local
+    /// address and routes act as one for routing: each connection sends on one of them, and
+    /// connections take turns.
+    ///
     /// # Errors
     ///
     /// Fails if a socket cannot report its local address.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use std::{num::NonZeroUsize, sync::Arc};
+    /// # use noq::{Endpoint, EndpointConfig, Runtime, SocketRoute, TokioRuntime};
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime = Arc::new(TokioRuntime);
+    /// let routes = vec![SocketRoute::new("0.0.0.0/0".parse()?)];
+    /// let count = NonZeroUsize::new(4).unwrap();
+    /// let sockets = noq::bind_parallel_sockets("0.0.0.0:4433".parse()?, count)?
+    ///     .into_iter()
+    ///     .map(|socket| Ok((runtime.wrap_udp_socket_next(socket)?, routes.clone())))
+    ///     .collect::<std::io::Result<Vec<_>>>()?;
+    /// let endpoint =
+    ///     Endpoint::new_with_multiple_sockets(EndpointConfig::default(), None, sockets, runtime)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// [`bind_parallel_sockets`]: crate::bind_parallel_sockets
     #[allow(clippy::type_complexity)] // A public type for the pair would only add API surface.
     pub fn new_with_multiple_sockets(
         config: EndpointConfig,
@@ -527,6 +590,81 @@ impl Endpoint {
             .await;
         }
     }
+}
+
+/// Binds `count` UDP sockets to `addr`, for an endpoint that receives on them in parallel
+///
+/// Pass each socket with the same routes to [`Endpoint::new_with_multiple_sockets`] or
+/// [`Endpoint::add_socket`], or use [`Endpoint::server_parallel`].
+///
+/// On Linux and Android, the sockets form one `SO_REUSEPORT` group. The kernel picks the socket
+/// for each datagram by a hash of its addresses, so the datagrams of a connection arrive on one
+/// socket, in order. Every socket must keep being received from: datagrams hashed to a socket
+/// nobody reads are lost. Elsewhere, the sockets are duplicates of one socket made with
+/// [`std::net::UdpSocket::try_clone`], which share one receive queue.
+///
+/// If the port of `addr` is 0, all sockets bind to the port the system picks for the first. An
+/// IPv6 socket is made dual-stack if the system allows it, like [`Endpoint::server`] does.
+///
+/// # Errors
+///
+/// Fails if a socket cannot be created, configured or bound.
+#[cfg(not(wasm_browser))]
+pub fn bind_parallel_sockets(
+    addr: SocketAddr,
+    count: NonZeroUsize,
+) -> io::Result<Vec<std::net::UdpSocket>> {
+    let first = bind_socket(addr, None)?;
+    let addr = first.local_addr()?;
+    let only_v6 = match addr {
+        SocketAddr::V6(_) => Some(SockRef::from(&first).only_v6()?),
+        SocketAddr::V4(_) => None,
+    };
+    let mut sockets = vec![first];
+    for _ in 1..count.get() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let socket = bind_socket(addr, only_v6)?;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let socket = sockets[0].try_clone()?;
+        sockets.push(socket);
+    }
+    debug!(%addr, count = count.get(), ?only_v6, "bound parallel sockets");
+    Ok(sockets)
+}
+
+/// Binds a socket for [`bind_parallel_sockets`], dual-stack if possible unless `only_v6` is set
+#[cfg(not(wasm_browser))]
+fn bind_socket(addr: SocketAddr, only_v6: Option<bool>) -> io::Result<std::net::UdpSocket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        match only_v6 {
+            Some(only_v6) => socket.set_only_v6(only_v6)?,
+            None => {
+                if let Err(e) = socket.set_only_v6(false) {
+                    debug!(%e, "unable to make socket dual-stack");
+                }
+            }
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    socket.set_reuse_port(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
+}
+
+/// Returns routes for all destinations `socket` can reach, as the only socket of its endpoint
+#[cfg(all(
+    not(wasm_browser),
+    any(feature = "runtime-tokio", feature = "runtime-smol"),
+    any(feature = "aws-lc-rs", feature = "ring"),
+))]
+fn default_routes(socket: &std::net::UdpSocket) -> io::Result<Vec<SocketRoute>> {
+    let route = |net: &str| SocketRoute::new(net.parse().expect("valid network"));
+    Ok(match socket.local_addr()? {
+        SocketAddr::V4(_) => vec![route("0.0.0.0/0")],
+        SocketAddr::V6(_) if SockRef::from(socket).only_v6()? => vec![route("::/0")],
+        SocketAddr::V6(_) => vec![route("::/0"), route("::ffff:0:0/96")],
+    })
 }
 
 /// Statistics on [Endpoint] activity
