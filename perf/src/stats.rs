@@ -86,6 +86,14 @@ impl Stats {
             "RPS: {:.2} ({} requests in {:4.2?})",
             rps, self.requests, dt,
         );
+        if let Some(interval) = self.intervals.last() {
+            let (upload, download) = interval.throughput();
+            println!(
+                "Throughput in the last interval: {:.2} Mb/s upload, {:.2} Mb/s download",
+                upload * 8.0 / 1000.0 / 1000.0,
+                download * 8.0 / 1000.0 / 1000.0,
+            );
+        }
         println!();
 
         println!("Stream metrics:\n");
@@ -214,6 +222,22 @@ impl Interval {
             streams: vec![],
             period,
         }
+    }
+
+    /// Returns the bytes per second sent and received in this interval, over all streams
+    fn throughput(&self) -> (f64, f64) {
+        let (mut sent, mut received) = (0, 0);
+        for stream in &self.streams {
+            if stream.sender {
+                sent += stream.bytes;
+            } else {
+                received += stream.bytes;
+            }
+        }
+        (
+            sent as f64 / self.period.seconds,
+            received as f64 / self.period.seconds,
+        )
     }
 
     fn record_stream_stats(&mut self, stream_stats: Arc<StreamStats>) {
