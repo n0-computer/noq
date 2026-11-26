@@ -1697,6 +1697,72 @@ fn idle_timeout() {
 }
 
 #[test]
+fn late_ack_does_not_extend_idle_timeout() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_, server_ch) = pair.connect();
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+    let start = pair.time;
+
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).is_closed() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        pair.time - start <= Duration::from_secs(60),
+        "closed after {:?}",
+        pair.time - start
+    );
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TimedOut,
+        })
+    );
+}
+
+#[test]
+fn late_ack_does_not_extend_close_timer() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_, server_ch) = pair.connect();
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+    let start = pair.time;
+    pair.server_conn_mut(server_ch)
+        .close(start, VarInt(0), Bytes::new());
+
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).is_drained() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        pair.time - start <= Duration::from_secs(60),
+        "drained after {:?}",
+        pair.time - start
+    );
+}
+
+#[test]
 fn connection_close_sends_acks() {
     let _guard = subscribe();
     let mut pair = Pair::default();

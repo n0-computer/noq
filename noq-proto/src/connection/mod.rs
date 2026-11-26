@@ -905,6 +905,8 @@ impl Connection {
     /// The timer is extended to 3*PTO if such value is greater than the configured timeout,
     /// applying the guidance of RFC9000 §10.1 to multipaths.
     ///
+    /// The extension is at most [`MAX_THREE_PTO`].
+    ///
     /// The timer only applies for non-closed, multiplath-negotiated connections.
     fn rearm_path_max_idle_timer(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
         let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
@@ -914,7 +916,10 @@ impl Connection {
         }
 
         if let Some(timeout) = self.path_data(path_id).idle_timeout {
-            let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
+            let dt = cmp::max(
+                timeout,
+                cmp::min(3 * self.pto(space, path_id), MAX_THREE_PTO),
+            );
             self.timers.set(timer, now + dt, self.qlog.with_time(now));
         } else {
             self.timers.stop(timer, self.qlog.with_time(now));
@@ -3889,7 +3894,10 @@ impl Connection {
                 self.timers
                     .stop(Timer::Conn(ConnTimer::Idle), self.qlog.with_time(now));
             } else {
-                let dt = cmp::max(timeout, 3 * self.max_pto_for_space(space));
+                let dt = cmp::max(
+                    timeout,
+                    cmp::min(3 * self.max_pto_for_space(space), MAX_THREE_PTO),
+                );
                 self.timers.set(
                     Timer::Conn(ConnTimer::Idle),
                     now + dt,
@@ -6692,7 +6700,7 @@ impl Connection {
         let pto_max = self.max_pto_for_space(self.highest_space);
         self.timers.set(
             Timer::Conn(ConnTimer::Close),
-            now + 3 * pto_max,
+            now + cmp::min(3 * pto_max, MAX_THREE_PTO),
             self.qlog.with_time(now),
         );
     }
@@ -7648,6 +7656,11 @@ const MAX_BACKOFF_EXPONENT: u32 = 16;
 ///
 /// This is the "normal" value we use.
 const MAX_PTO_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The longest time 3*PTO extends an idle timeout or keeps a closing connection.
+// The peer controls the PTO through its ACK timing. Without this bound it decides how long a
+// silent connection or a graceful close lasts.
+const MAX_THREE_PTO: Duration = Duration::from_secs(60);
 
 /// The idle time, below which we use the shorter [`MAX_PTO_FAST_INTERVAL`].
 const MIN_IDLE_FOR_FAST_PTO: Duration = Duration::from_secs(25);
