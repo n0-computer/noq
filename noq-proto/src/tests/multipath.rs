@@ -2230,6 +2230,34 @@ fn path_recovers_after_silent_gap_via_keepalive() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn late_ack_does_not_extend_path_idle_timeout() {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder()
+        .with_latency(Duration::from_millis(1))
+        .enable_multipath();
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(25)));
+    let mut pair = builder.connect();
+
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.ping(Server);
+    pair.drive();
+    let rtt = pair.conn(Server).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+
+    let idle = pair
+        .conn(Server)
+        .timer_pending(Timer::PerPath(PathId::ZERO, PathTimer::PathIdle))
+        .unwrap();
+    assert!(
+        idle - pair.time <= Duration::from_secs(60),
+        "path idle timer in {:?}",
+        idle - pair.time
+    );
+}
+
 /// Tests NAT traversal manages to open a 2nd path.
 #[test]
 fn test_simple_nat_traveral_opens_path() -> TestResult {
