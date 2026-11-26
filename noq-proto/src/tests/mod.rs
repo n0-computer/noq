@@ -5571,3 +5571,152 @@ fn qlog_packet_lost_trigger() {
         ]
     );
 }
+
+/// Builds an encrypted client Initial packet padded to `size` bytes.
+///
+/// `reserved_bits` is OR-ed into the first header byte before applying header protection,
+/// allowing tests to construct packets that decrypt validly but fail header validation.
+fn forged_initial(
+    server_config: &ServerConfig,
+    number: u8,
+    reserved_bits: u8,
+    frames: &[u8],
+    size: usize,
+) -> Vec<u8> {
+    let version = DEFAULT_SUPPORTED_VERSIONS[0];
+    let dst_cid = ConnectionId::new(&[1; 8]);
+    let keys = server_config.crypto.initial_keys(version, dst_cid).unwrap();
+    let mut packet = Vec::new();
+    let partial = Header::Initial(InitialHeader {
+        dst_cid,
+        src_cid: ConnectionId::new(&[2; 8]),
+        token: Bytes::new(),
+        number: PacketNumber::U8(number),
+        version,
+    })
+    .encode(&mut packet);
+    packet[0] |= reserved_bits;
+    packet.extend_from_slice(frames);
+    packet.resize(size, 0);
+    partial.finish(
+        &mut packet,
+        keys.header.remote.as_ref(),
+        Some((u64::from(number), PathId::ZERO, keys.packet.remote.as_ref())),
+    );
+    packet
+}
+
+/// Encoded `CONNECTION_CLOSE` frame with error code `PROTOCOL_VIOLATION` and no reason phrase.
+const CONNECTION_CLOSE_FRAME: [u8; 4] = [0x1c, 0x0a, 0x00, 0x00];
+const PING_FRAME: [u8; 1] = [0x01];
+/// Mask for the two reserved bits in a long header's first byte.
+const RESERVED_BITS: u8 = 0x0c;
+
+/// Verifies that a malformed packet received while draining is ignored rather than
+/// transitioning the connection back to the closed state.
+///
+/// Regression test for ANT-2026-KWYYCIMM: a transport error from set reserved header bits on a
+/// draining connection previously tried to transition from draining to closed, which panicked.
+#[test]
+fn draining_connection_ignores_protocol_violation() {
+    let _guard = subscribe();
+    let network_path = FourTuple {
+        remote: "[::2]:7890".parse().unwrap(),
+        local_ip: None,
+    };
+    let server_config = Arc::new(server_config());
+    let mut server = Endpoint::new(Default::default(), Some(server_config.clone()), true);
+    let now = Instant::now();
+    let size = usize::from(MIN_INITIAL_SIZE);
+    let mut buf = Vec::new();
+
+    let close = forged_initial(&server_config, 0, 0, &CONNECTION_CLOSE_FRAME, size);
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        server.handle(now, network_path, None, close[..].into(), &mut buf)
+    else {
+        panic!("expected a new connection");
+    };
+    let (_, mut conn) = server.accept(incoming, now, &mut buf, None).unwrap();
+    assert!(conn.is_draining());
+
+    let reserved_bits_set = forged_initial(&server_config, 1, RESERVED_BITS, &PING_FRAME, size);
+    let Some(DatagramEvent::ConnectionEvent(_, event)) = server.handle(
+        now,
+        network_path,
+        None,
+        reserved_bits_set[..].into(),
+        &mut buf,
+    ) else {
+        panic!("expected an event for the connection");
+    };
+    conn.handle_event(event);
+    assert!(conn.is_draining());
+}
+
+/// Same scenario as [`draining_connection_ignores_protocol_violation`], but with both Initial
+/// packets coalesced into a single datagram so that both are processed during [`Endpoint::accept`].
+#[test]
+fn draining_connection_ignores_coalesced_protocol_violation() {
+    let _guard = subscribe();
+    let network_path = FourTuple {
+        remote: "[::2]:7890".parse().unwrap(),
+        local_ip: None,
+    };
+    let server_config = Arc::new(server_config());
+    let mut server = Endpoint::new(Default::default(), Some(server_config.clone()), true);
+    let now = Instant::now();
+    let half = usize::from(MIN_INITIAL_SIZE) / 2;
+    let mut buf = Vec::new();
+
+    let mut datagram = forged_initial(&server_config, 0, 0, &CONNECTION_CLOSE_FRAME, half);
+    datagram.extend(forged_initial(
+        &server_config,
+        1,
+        RESERVED_BITS,
+        &PING_FRAME,
+        half,
+    ));
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        server.handle(now, network_path, None, datagram[..].into(), &mut buf)
+    else {
+        panic!("expected a new connection");
+    };
+    let (_, conn) = server.accept(incoming, now, &mut buf, None).unwrap();
+    assert!(conn.is_draining());
+}
+
+/// Verifies that receiving a `CONNECTION_CLOSE` in the first Initial packet arms the close
+/// timer, so the connection finishes draining even when the idle timeout is disabled.
+#[test]
+fn close_in_first_packet_drains_after_close_timer() {
+    let _guard = subscribe();
+    let network_path = FourTuple {
+        remote: "[::2]:7890".parse().unwrap(),
+        local_ip: None,
+    };
+    let mut server_config = server_config();
+    Arc::get_mut(&mut server_config.transport)
+        .unwrap()
+        .max_idle_timeout(None);
+    let server_config = Arc::new(server_config);
+    let mut server = Endpoint::new(Default::default(), Some(server_config.clone()), true);
+    let now = Instant::now();
+    let size = usize::from(MIN_INITIAL_SIZE);
+    let mut buf = Vec::new();
+
+    let close = forged_initial(&server_config, 0, 0, &CONNECTION_CLOSE_FRAME, size);
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        server.handle(now, network_path, None, close[..].into(), &mut buf)
+    else {
+        panic!("expected a new connection");
+    };
+    let (_, mut conn) = server.accept(incoming, now, &mut buf, None).unwrap();
+    assert!(conn.is_draining());
+
+    let deadline = conn
+        .poll_timeout()
+        .expect("a draining connection must have a deadline");
+    assert!(deadline > now);
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+}
