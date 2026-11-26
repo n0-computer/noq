@@ -476,6 +476,12 @@ impl Connection {
         self.timers.get(timer)
     }
 
+    /// Whether the connection is in the draining state
+    #[cfg(test)]
+    pub(crate) fn is_draining(&self) -> bool {
+        matches!(self.state.as_type(), StateType::Draining)
+    }
+
     /// Returns application-facing events
     ///
     /// Connections should be polled for events after:
@@ -3991,7 +3997,16 @@ impl Connection {
             &mut qlog,
         )?;
         self.qlog.emit_packet_received(qlog, now);
-        if let Some(data) = remaining {
+
+        // The first packet may already close the connection, e.g. via a CONNECTION_CLOSE
+        // frame. In that case, clean up, arm the close timer as `handle_packet` does on
+        // closing, and skip any remaining coalesced packets.
+        if self.state.is_closed() {
+            self.close_common();
+            if !self.state.is_drained() {
+                self.set_close_timer(now);
+            }
+        } else if let Some(data) = remaining {
             self.handle_coalesced(now, network_path, path_id, ecn, data);
         }
 
@@ -4286,6 +4301,23 @@ impl Connection {
                 network_path,
                 packet.header.dst_cid(),
             );
+        }
+
+        // Per RFC 9000 §10.2.2, a draining endpoint must discard all further packets
+        // (https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2.2), except for a
+        // stateless reset, which transitions the connection to drained immediately.
+        //
+        // Returning before `decrypt_packet` also keeps the error handling below from ever
+        // seeing a draining or drained connection: it would otherwise try to close it on a
+        // transport error from a malformed packet, which is not a valid state transition.
+        if !stateless_reset
+            && matches!(
+                self.state.as_type(),
+                StateType::Draining | StateType::Drained
+            )
+        {
+            trace!("dropping packet on draining connection");
+            return;
         }
 
         let was_closed = self.state.is_closed();
