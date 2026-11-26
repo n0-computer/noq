@@ -6485,13 +6485,14 @@ impl Connection {
                 break;
             };
             // Path was discarded after this CID was queued, drop.
-            let Some(cid_state) = self.local_cid_state.get(&issued.path_id) else {
+            let Some(cid_state) = self.local_cid_state.get_mut(&issued.path_id) else {
                 debug!(
                     path = %issued.path_id, seq = issued.sequence,
                     "dropping queued NEW_CONNECTION_ID for discarded path",
                 );
                 continue;
             };
+            cid_state.on_cid_sent(issued.sequence);
             let retire_prior_to = cid_state.retire_prior_to();
 
             let cid_path_id = match is_multipath_negotiated {
