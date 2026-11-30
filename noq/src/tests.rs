@@ -16,7 +16,7 @@ use std::{
     str,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
@@ -2003,6 +2003,84 @@ async fn recv_stream_cancel_read_to_end_then_ordered_read_is_closed() {
             send.write_all(b"hello").await.unwrap();
             ordered_read_done.wait().await;
         },
+    );
+}
+
+#[tokio::test]
+async fn read_to_end_limit_covers_data_read_out_of_order() {
+    let _guard = subscribe();
+    const BLOCK: [u8; 800] = [42; 800];
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint("server");
+    let server_addr = server.local_addr().unwrap();
+    let mut transport_config = TransportConfig::default();
+    transport_config.mtu_discovery_config(None);
+    let client = factory.endpoint_with_config("client", transport_config);
+    let client_addr = client.local_addr().unwrap();
+
+    let proxy = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let is_holding = Arc::new(AtomicBool::new(false));
+    let blocks_seen = Arc::new(AtomicUsize::new(0));
+    tokio::spawn({
+        let is_holding = is_holding.clone();
+        let blocks_seen = blocks_seen.clone();
+        async move {
+            let mut buf = [0; 2048];
+            loop {
+                let (len, from) = proxy.recv_from(&mut buf).await.unwrap();
+                let to = if from == client_addr {
+                    server_addr
+                } else {
+                    client_addr
+                };
+                if from == client_addr
+                    && len > BLOCK.len()
+                    && is_holding.load(Ordering::Relaxed)
+                    && blocks_seen.fetch_add(1, Ordering::Relaxed) != 1
+                {
+                    continue;
+                }
+                proxy.send_to(&buf[..len], to).await.unwrap();
+            }
+        }
+    });
+
+    let (conn, server_conn) = tokio::join!(
+        async {
+            client
+                .connect(proxy_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async { server.accept().await.unwrap().await.unwrap() },
+    );
+    let mut send = conn.open_uni().await.unwrap();
+    is_holding.store(true, Ordering::Relaxed);
+    send.write_all(&BLOCK).await.unwrap();
+    while blocks_seen.load(Ordering::Relaxed) == 0 {
+        tokio::task::yield_now().await;
+    }
+    send.write_all(&BLOCK).await.unwrap();
+    send.finish().unwrap();
+
+    let mut recv = server_conn.accept_uni().await.unwrap();
+    let mut fut = pin!(recv.read_to_end(BLOCK.len()));
+    let first_poll = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    is_holding.store(false, Ordering::Relaxed);
+
+    let res = match first_poll {
+        Poll::Ready(res) => res,
+        Poll::Pending => tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .unwrap(),
+    };
+    assert_eq!(
+        res.map(|data| data.len()),
+        Err(crate::ReadToEndError::TooLong)
     );
 }
 
