@@ -634,7 +634,7 @@
 <a href=#634 id=634 data-nosnippet>634</a>    hdr: <span class="kw-2">&amp;mut </span>libc::msghdr,
 <a href=#635 id=635 data-nosnippet>635</a>    iov: <span class="kw-2">&amp;mut </span>libc::iovec,
 <a href=#636 id=636 data-nosnippet>636</a>    ctrl: <span class="kw-2">&amp;mut </span>cmsg::Aligned&lt;[u8; cmsg::LEN]&gt;,
-<a href=#637 id=637 data-nosnippet>637</a>    <span class="attr">#[allow(unused_variables)] </span><span class="comment">// only used on FreeBSD &amp; macOS
+<a href=#637 id=637 data-nosnippet>637</a>    <span class="attr">#[allow(unused_variables)] </span><span class="comment">// only used on BSD &amp; Solaris
 <a href=#638 id=638 data-nosnippet>638</a>    </span>encode_src_ip: bool,
 <a href=#639 id=639 data-nosnippet>639</a>    sendmsg_einval: bool,
 <a href=#640 id=640 data-nosnippet>640</a>) {
@@ -683,7 +683,7 @@
 <a href=#683 id=683 data-nosnippet>683</a>    <span class="kw">if let </span><span class="prelude-val">Some</span>(ip) = <span class="kw-2">&amp;</span>transmit.src_ip {
 <a href=#684 id=684 data-nosnippet>684</a>        <span class="kw">match </span>ip {
 <a href=#685 id=685 data-nosnippet>685</a>            IpAddr::V4(v4) =&gt; {
-<a href=#686 id=686 data-nosnippet>686</a>                <span class="attr">#[cfg(any(target_os = <span class="string">"linux"</span>, target_os = <span class="string">"android"</span>))]
+<a href=#686 id=686 data-nosnippet>686</a>                <span class="attr">#[cfg(any(target_os = <span class="string">"linux"</span>, target_os = <span class="string">"android"</span>, apple))]
 <a href=#687 id=687 data-nosnippet>687</a>                </span>{
 <a href=#688 id=688 data-nosnippet>688</a>                    <span class="kw">let </span>pktinfo = libc::in_pktinfo {
 <a href=#689 id=689 data-nosnippet>689</a>                        ipi_ifindex: <span class="number">0</span>,
@@ -694,7 +694,7 @@
 <a href=#694 id=694 data-nosnippet>694</a>                    };
 <a href=#695 id=695 data-nosnippet>695</a>                    encoder.push(libc::IPPROTO_IP, libc::IP_PKTINFO, pktinfo);
 <a href=#696 id=696 data-nosnippet>696</a>                }
-<a href=#697 id=697 data-nosnippet>697</a>                <span class="attr">#[cfg(any(bsd, apple, solarish))]
+<a href=#697 id=697 data-nosnippet>697</a>                <span class="attr">#[cfg(any(bsd, solarish))]
 <a href=#698 id=698 data-nosnippet>698</a>                </span>{
 <a href=#699 id=699 data-nosnippet>699</a>                    <span class="kw">if </span>encode_src_ip {
 <a href=#700 id=700 data-nosnippet>700</a>                        <span class="kw">let </span>addr = libc::in_addr {
