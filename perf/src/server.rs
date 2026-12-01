@@ -1,4 +1,12 @@
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -21,6 +29,11 @@ pub struct Opt {
     /// TLS certificate in PEM format
     #[clap(short = 'c', long = "cert", requires = "key")]
     cert: Option<PathBuf>,
+    /// Print the server's throughput every this many seconds, as one JSON object per line
+    ///
+    /// Counts stream payload received and sent over all connections. 0 disables it.
+    #[clap(long, default_value = "0")]
+    stats_interval: u64,
     /// Common options
     #[command(flatten)]
     common: CommonOpt,
@@ -84,6 +97,10 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     info!("listening on {}", endpoint.local_addr().unwrap());
 
+    if opt.stats_interval > 0 {
+        tokio::spawn(print_server_stats(Duration::from_secs(opt.stats_interval)));
+    }
+
     let opt = Arc::new(opt);
 
     while let Some(handshake) = endpoint.accept().await {
@@ -96,6 +113,27 @@ pub async fn run(opt: Opt) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Stream payload the server sent, for `--stats-interval`
+static SENT: AtomicU64 = AtomicU64::new(0);
+/// Stream payload the server received, for `--stats-interval`
+static RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+/// Prints the server's throughput every `interval`, as one JSON object per line
+async fn print_server_stats(interval: Duration) {
+    let mut last = Instant::now();
+    loop {
+        tokio::time::sleep(interval).await;
+        let now = Instant::now();
+        let secs = now.duration_since(last).as_secs_f64();
+        last = now;
+        let sent = SENT.swap(0, Ordering::Relaxed);
+        let received = RECEIVED.swap(0, Ordering::Relaxed);
+        println!(
+            r#"{{"server_interval":{{"secs":{secs:.3},"sent_bytes":{sent},"received_bytes":{received}}}}}"#
+        );
+    }
 }
 
 async fn handle(handshake: noq::Incoming, opt: Arc<Opt>) -> Result<()> {
@@ -188,7 +226,10 @@ async fn drain_stream(mut stream: noq::RecvStream) -> Result<()> {
         Bytes::new(), Bytes::new(), Bytes::new(), Bytes::new(),
         Bytes::new(), Bytes::new(), Bytes::new(), Bytes::new(),
     ];
-    while stream.read_many_chunks(&mut bufs[..]).await?.is_some() {}
+    while let Some(n) = stream.read_many_chunks(&mut bufs[..]).await? {
+        let bytes: usize = bufs[..n].iter().map(|b| b.len()).sum();
+        RECEIVED.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
     debug!("finished reading {}", stream.id());
     Ok(())
 }
@@ -202,6 +243,7 @@ async fn respond(mut bytes: u64, mut stream: noq::SendStream) -> Result<()> {
             .write_chunk(Bytes::from_static(&DATA[..chunk_len as usize]))
             .await
             .context("sending response")?;
+        SENT.fetch_add(chunk_len, Ordering::Relaxed);
         bytes -= chunk_len;
     }
     debug!("finished responding on {}", stream.id());

@@ -41,6 +41,12 @@ pub struct Opt {
     /// Number of bidirectional requests to maintain concurrently
     #[clap(long, default_value = "1")]
     bi_requests: u64,
+    /// Load both directions at once on every connection
+    ///
+    /// Runs the bidirectional requests twice in parallel: once uploading `--upload-size` without
+    /// a download, and once downloading `--download-size` without an upload.
+    #[clap(long)]
+    bidi: bool,
     /// Number of bytes to request
     ///
     /// This can use SI suffixes for sizes. For example, 1M will transfer
@@ -157,6 +163,24 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     let mut drivers = JoinSet::new();
     for connection in &connections {
+        if opt.bidi {
+            // An upload-only and a download-only loop, so both directions run at once.
+            drivers.spawn(drive_bi(
+                connection.clone(),
+                stream_stats.clone(),
+                opt.bi_requests,
+                opt.upload_size,
+                0,
+            ));
+            drivers.spawn(drive_bi(
+                connection.clone(),
+                stream_stats.clone(),
+                opt.bi_requests,
+                0,
+                opt.download_size,
+            ));
+            continue;
+        }
         drivers.spawn(drive_uni(
             connection.clone(),
             stream_stats.clone(),
