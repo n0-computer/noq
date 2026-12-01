@@ -3067,6 +3067,15 @@ impl Connection {
             if path_data.first_packet_after_rtt_sample.is_none() {
                 path_data.first_packet_after_rtt_sample = Some((space.kind(), next_pn));
             }
+
+            // ACKs may arrive on a different path than the packets they acknowledge. Let the next
+            // send on the acknowledged path reset its idle timer.
+            //
+            // Unvalidated paths rely on the idle timer to fail validation; late ACKs must not
+            // rearm abandoned paths.
+            if self.path_data(path).validated && !self.abandoned_paths.contains(&path) {
+                self.path_data_mut(path).permit_idle_reset = true;
+            }
         }
 
         // Must be called before crypto/pto_count are clobbered
