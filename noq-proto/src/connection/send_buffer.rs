@@ -213,6 +213,22 @@ impl SendBuffer {
         self.data.append(data);
     }
 
+    /// Discards all buffered data and keeps the offset as the stream's final size.
+    pub(super) fn clear(&mut self) {
+        let offset = self.offset();
+        *self = Self {
+            data: SendBufferData {
+                offset,
+                len: 0,
+                segments: VecDeque::new(),
+                last_segment: BytesMut::new(),
+            },
+            unsent: offset,
+            acks: ArrayRangeSet::new(),
+            retransmits: ArrayRangeSet::new(),
+        };
+    }
+
     /// Discard a range of acknowledged stream data
     pub(super) fn ack(&mut self, mut range: Range<u64>) {
         // Clamp the range to data which is still tracked
