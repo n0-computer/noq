@@ -1,3 +1,5 @@
+#[cfg(feature = "json-output")]
+use std::{fs::File, io::Write, path::Path};
 use std::{
     net::SocketAddr,
     path::PathBuf,
@@ -29,11 +31,16 @@ pub struct Opt {
     /// TLS certificate in PEM format
     #[clap(short = 'c', long = "cert", requires = "key")]
     cert: Option<PathBuf>,
-    /// Print the server's throughput every this many seconds, as one JSON object per line
+    /// Print the server's throughput every this many seconds
     ///
     /// Counts stream payload received and sent over all connections. 0 disables it.
     #[clap(long, default_value = "0")]
     stats_interval: u64,
+    /// File path to write the `--stats-interval` records to, as one JSON object per line. If
+    /// the file is '-', stdout will be used instead of the human-readable lines
+    #[cfg(feature = "json-output")]
+    #[clap(long)]
+    json: Option<PathBuf>,
     /// Common options
     #[command(flatten)]
     common: CommonOpt,
@@ -98,7 +105,29 @@ pub async fn run(opt: Opt) -> Result<()> {
     info!("listening on {}", endpoint.local_addr().unwrap());
 
     if opt.stats_interval > 0 {
-        tokio::spawn(print_server_stats(Duration::from_secs(opt.stats_interval)));
+        #[cfg(feature = "json-output")]
+        let output = match &opt.json {
+            None => StatsOutput {
+                text: true,
+                json: None,
+            },
+            Some(path) if path == Path::new("-") => StatsOutput {
+                text: false,
+                json: Some(Box::new(std::io::stdout())),
+            },
+            Some(path) => StatsOutput {
+                text: true,
+                json: Some(Box::new(
+                    File::create(path).with_context(|| format!("creating {}", path.display()))?,
+                )),
+            },
+        };
+        #[cfg(not(feature = "json-output"))]
+        let output = StatsOutput { text: true };
+        tokio::spawn(print_server_stats(
+            Duration::from_secs(opt.stats_interval),
+            output,
+        ));
     }
 
     let opt = Arc::new(opt);
@@ -120,19 +149,73 @@ static SENT: AtomicU64 = AtomicU64::new(0);
 /// Stream payload the server received, for `--stats-interval`
 static RECEIVED: AtomicU64 = AtomicU64::new(0);
 
-/// Prints the server's throughput every `interval`, as one JSON object per line
-async fn print_server_stats(interval: Duration) {
+/// Where `--stats-interval` prints the server's throughput to
+struct StatsOutput {
+    /// Whether to print human-readable lines on stdout
+    text: bool,
+    /// Where to write one JSON object per line, see `--json`
+    #[cfg(feature = "json-output")]
+    json: Option<Box<dyn Write + Send>>,
+}
+
+/// The stream payload the server moved in one `--stats-interval`
+#[cfg_attr(feature = "json-output", derive(serde::Serialize))]
+struct ServerInterval {
+    secs: f64,
+    sent_bytes: u64,
+    received_bytes: u64,
+}
+
+/// A JSON line of `--json`: `{"server_interval": {...}}`
+#[cfg(feature = "json-output")]
+#[derive(serde::Serialize)]
+struct ServerIntervalLine<'a> {
+    server_interval: &'a ServerInterval,
+}
+
+impl ServerInterval {
+    /// Returns the throughput of `bytes` in this interval, in Mb/s
+    fn mbps(&self, bytes: u64) -> f64 {
+        bytes as f64 * 8.0 / 1000.0 / 1000.0 / self.secs
+    }
+}
+
+/// Prints the server's throughput every `interval`
+async fn print_server_stats(interval: Duration, output: StatsOutput) {
+    #[cfg(feature = "json-output")]
+    let mut json = output.json;
     let mut last = Instant::now();
     loop {
         tokio::time::sleep(interval).await;
         let now = Instant::now();
-        let secs = now.duration_since(last).as_secs_f64();
+        let stats = ServerInterval {
+            secs: now.duration_since(last).as_secs_f64(),
+            sent_bytes: SENT.swap(0, Ordering::Relaxed),
+            received_bytes: RECEIVED.swap(0, Ordering::Relaxed),
+        };
         last = now;
-        let sent = SENT.swap(0, Ordering::Relaxed);
-        let received = RECEIVED.swap(0, Ordering::Relaxed);
-        println!(
-            r#"{{"server_interval":{{"secs":{secs:.3},"sent_bytes":{sent},"received_bytes":{received}}}}}"#
-        );
+        if output.text {
+            println!(
+                "Throughput in the last {:.2?}: {:.2} Mb/s received, {:.2} Mb/s sent",
+                Duration::from_secs_f64(stats.secs),
+                stats.mbps(stats.received_bytes),
+                stats.mbps(stats.sent_bytes),
+            );
+        }
+        #[cfg(feature = "json-output")]
+        if let Some(out) = &mut json {
+            let line = ServerIntervalLine {
+                server_interval: &stats,
+            };
+            let written = serde_json::to_writer(&mut *out, &line)
+                .map_err(std::io::Error::from)
+                .and_then(|()| writeln!(out))
+                .and_then(|()| out.flush());
+            if let Err(err) = written {
+                error!("writing server stats failed: {err}");
+                return;
+            }
+        }
     }
 }
 
