@@ -2230,6 +2230,121 @@ fn path_recovers_after_silent_gap_via_keepalive() -> TestResult {
     Ok(())
 }
 
+fn backup_path_pair(path_idle: Duration, path_keep_alive: Duration) -> (ConnPair, PathId) {
+    let mut builder = ConnPair::builder().enable_multipath();
+    for cfg in [
+        &mut builder.client_transport_cfg,
+        &mut builder.server_transport_cfg,
+    ] {
+        cfg.max_idle_timeout = None;
+    }
+    builder
+        .client_transport_cfg
+        .default_path_keep_alive_interval(Some(path_keep_alive))
+        .default_path_max_idle_timeout(Some(path_idle));
+    let mut pair = builder.connect();
+
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair
+        .open_path(
+            Client,
+            FourTuple::from_remote(server_addr),
+            PathStatus::Backup,
+        )
+        .expect("opening a second path");
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id, .. })) if id == backup
+    );
+
+    pair.set_path_max_idle_timeout(Client, PathId::ZERO, None)
+        .expect("path zero is open");
+
+    (pair, backup)
+}
+
+/// `Pair::step` stops while keep-alive and idle timers are still pending, so advance time
+/// directly instead.
+#[track_caller]
+fn timed_out_paths_over(
+    pair: &mut ConnPair,
+    duration: Duration,
+    server_blackhole: bool,
+) -> Vec<PathId> {
+    const MAX_STEPS: usize = 10_000;
+
+    let deadline = pair.time + duration;
+    let mut timed_out = Vec::new();
+    let mut steps = 0;
+    while pair.time < deadline {
+        assert!(steps < MAX_STEPS, "simulated time stopped advancing");
+        steps += 1;
+
+        pair.drive_client();
+        if server_blackhole {
+            pair.server.inbound.clear();
+        }
+        pair.drive_server();
+
+        while let Some(event) = pair.poll(Client) {
+            if let Event::Path(PathEvent::Abandoned {
+                id,
+                reason: PathAbandonReason::TimedOut,
+                ..
+            }) = event
+            {
+                info!(%id, "path timed out");
+                timed_out.push(id);
+            }
+        }
+
+        if !pair.advance_time() {
+            break;
+        }
+    }
+    assert!(
+        !timed_out.is_empty() || pair.time >= deadline,
+        "the connection ran out of timers before the run was over, so nothing was observed"
+    );
+    timed_out
+}
+
+#[test]
+fn backup_path_survives_when_its_keep_alive_acks_arrive_on_another_path() -> TestResult {
+    let _guard = subscribe();
+
+    let path_idle = Duration::from_secs(15);
+    let path_keep_alive = Duration::from_secs(5);
+    let (mut pair, backup) = backup_path_pair(path_idle, path_keep_alive);
+
+    let timed_out = timed_out_paths_over(&mut pair, 4 * path_idle, false);
+
+    assert!(
+        !timed_out.contains(&backup),
+        "the backup path was given up as idle although every keep-alive ping on it was acknowledged"
+    );
+    assert!(pair.paths(Client).contains(&backup));
+    Ok(())
+}
+
+#[test]
+fn backup_path_with_unacknowledged_keep_alives_still_times_out() -> TestResult {
+    let _guard = subscribe();
+
+    let path_idle = Duration::from_secs(15);
+    let path_keep_alive = Duration::from_secs(5);
+    let (mut pair, backup) = backup_path_pair(path_idle, path_keep_alive);
+
+    let timed_out = timed_out_paths_over(&mut pair, 3 * path_idle, true);
+
+    assert!(
+        timed_out.contains(&backup),
+        "the backup path was never acknowledged and still was not given up"
+    );
+    Ok(())
+}
+
 /// Tests NAT traversal manages to open a 2nd path.
 #[test]
 fn test_simple_nat_traveral_opens_path() -> TestResult {
