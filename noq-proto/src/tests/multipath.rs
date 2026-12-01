@@ -2665,11 +2665,6 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
     Ok(())
 }
 
-/// Connection idle timeout on both sides: past the path-level one, so the path times out first.
-const CONNECTION_IDLE: Duration = Duration::from_secs(30);
-const PATH_IDLE: Duration = Duration::from_secs(15);
-const KEEP_ALIVE: Duration = Duration::from_secs(5);
-
 /// `poll_transmit` must tolerate a connection whose last path was abandoned by the peer:
 /// between the abandoned path's drain (3·PTO of the measured RTT) and the `NoAvailablePath`
 /// grace close (3·PTO of the initial RTT) the path map is empty while the connection is still
@@ -2679,23 +2674,28 @@ const KEEP_ALIVE: Duration = Duration::from_secs(5);
 fn remote_path_abandon_last_path_leaves_empty_path_map() -> TestResult {
     let _guard = subscribe();
 
+    // Connection idle timeout on both sides: past the path-level one, so the path times out first.
+    let connection_idle = Duration::from_secs(30);
+    let path_idle = Duration::from_secs(15);
+    let keep_alive = Duration::from_secs(5);
+
     let mut builder = ConnPair::builder();
     {
         // The panicking block only runs with ACK frequency enabled. 333 ms is the production
         // initial RTT; the drain-before-grace ordering below depends on it.
         let server = &mut builder.server_transport_cfg;
         server.max_concurrent_multipath_paths(2);
-        server.max_idle_timeout(Some(CONNECTION_IDLE.try_into().unwrap()));
+        server.max_idle_timeout(Some(connection_idle.try_into().unwrap()));
         server.ack_frequency_config(Some(crate::AckFrequencyConfig::default()));
         server.initial_rtt(Duration::from_millis(333));
 
         // Path-level idle timeout, with keep-alives holding the connection itself open.
         let client = &mut builder.client_transport_cfg;
         client.max_concurrent_multipath_paths(2);
-        client.max_idle_timeout(Some(CONNECTION_IDLE.try_into().unwrap()));
-        client.keep_alive_interval(Some(KEEP_ALIVE));
-        client.default_path_keep_alive_interval(Some(KEEP_ALIVE));
-        client.default_path_max_idle_timeout(Some(PATH_IDLE));
+        client.max_idle_timeout(Some(connection_idle.try_into().unwrap()));
+        client.keep_alive_interval(Some(keep_alive));
+        client.default_path_keep_alive_interval(Some(keep_alive));
+        client.default_path_max_idle_timeout(Some(path_idle));
         client.initial_rtt(Duration::from_millis(333));
     }
     let (mut pair, _, _) = builder.lax_connect();
@@ -2719,7 +2719,7 @@ fn remote_path_abandon_last_path_leaves_empty_path_map() -> TestResult {
             "simulated time stopped advancing while the backup path was opened"
         );
     }
-    let dead_server_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 2, 2], 1));
+    let dead_server_addr = SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 2, 2], 1));
     let backup = pair.open_path(
         Client,
         FourTuple::from_remote(dead_server_addr),
@@ -2732,7 +2732,7 @@ fn remote_path_abandon_last_path_leaves_empty_path_map() -> TestResult {
     // guard doesn't hold. It fires one keep-alive period late: the first ping is allowed to
     // rearm the path's idle timer once, hence the slack in the deadline.
     let mut client_abandoned = false;
-    let deadline = blackout + PATH_IDLE + KEEP_ALIVE + Duration::from_secs(5);
+    let deadline = blackout + path_idle + keep_alive + Duration::from_secs(5);
     while pair.time < deadline && !client_abandoned {
         assert!(
             drive_blackholed(&mut pair),
