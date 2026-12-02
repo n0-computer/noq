@@ -2,7 +2,36 @@
 
 All notable changes to noq will be documented in this file.
 
-## [1.5.0](https://github.com/n0-computer/noq/compare/noq-v1.4.0..1.5.0) - 2026-11-19
+## [1.6.0](https://github.com/n0-computer/noq/compare/noq-v1.5.0..noq-v1.6.0) - 2026-12-02
+
+### ⛰️  Features
+
+- Add per-stream incremental scheduling ([#859](https://github.com/n0-computer/noq/issues/859)) - ([b0877e0](https://github.com/n0-computer/noq/commit/b0877e0f88a92fa8cb1041151247cd0a7297fac1))
+
+### 🐛 Bug Fixes
+
+- *(noq)* Port quinn's read_to_end limit fix - ([938eb7e](https://github.com/n0-computer/noq/commit/938eb7eec5a8b45dd2a8e1883e7f681b7b359824))
+- *(proto)* Refuse to retire connection IDs that were not sent - ([5e095e9](https://github.com/n0-computer/noq/commit/5e095e9e9311f5ca448df9c9697434e35784bfcb))
+- *(proto)* Avoid processing further packets once a connection is draining - ([2a568d2](https://github.com/n0-computer/noq/commit/2a568d2878d725b4b2a18b23a447565d97c777ac))
+- *(proto)* Cap the 3*PTO in the idle and close timers at 60 s - ([8ad1452](https://github.com/n0-computer/noq/commit/8ad14520143478cf61758087009a6d68d1d460a5))
+- *(proto)* Drop a stream's send buffer when it is reset - ([e08ea53](https://github.com/n0-computer/noq/commit/e08ea53c146c86839a8385d96fab492a60eadf40))
+- *(udp)* Honor IPv4 source addresses on Apple platforms ([#912](https://github.com/n0-computer/noq/issues/912)) - ([45dedb4](https://github.com/n0-computer/noq/commit/45dedb4784e422601c4e223ae6006c491cf25d96))
+
+### 🚜 Refactor
+
+- *(proto)* Avoid PathId allocation when building PATH_ACKS ([#901](https://github.com/n0-computer/noq/issues/901)) - ([9c5052e](https://github.com/n0-computer/noq/commit/9c5052e86e3ff4020e343632b7e388fb6f0dbef8))
+- *(proto)* Call the std-only float math through crate-root helpers ([#848](https://github.com/n0-computer/noq/issues/848)) - ([b36dc4d](https://github.com/n0-computer/noq/commit/b36dc4de8e6859a71ff7df23452411bd3e1c7b64))
+- *(proto)* Store sent packets in runs of packet numbers - ([4797f92](https://github.com/n0-computer/noq/commit/4797f923b4311254196118a1d73605fa8cd2685a))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update lockfile to `pin-project-lite`@v0.2.19 - ([1cb2315](https://github.com/n0-computer/noq/commit/1cb231599db6168e1b5d7f1fa9788b68b3420115))
+
+### Deps
+
+- Bump url for RUSTSEC-2026-0592 ([#909](https://github.com/n0-computer/noq/issues/909)) - ([53c51e2](https://github.com/n0-computer/noq/commit/53c51e2249a8cabf998ac386f8a425c22b716427))
+
+## [noq-v1.5.0](https://github.com/n0-computer/noq/compare/noq-v1.4.0..noq-v1.5.0) - 2026-11-19
 
 ### ⛰️  Features
 
@@ -33,6 +62,7 @@ All notable changes to noq will be documented in this file.
 - Upgrade async-executor and allow warnings in patchbay build ([#888](https://github.com/n0-computer/noq/issues/888)) - ([99ad1cc](https://github.com/n0-computer/noq/commit/99ad1cc0c7a967f156b72ca7fa789919a68e2b1e))
 - Humantime is unmaintained ([#900](https://github.com/n0-computer/noq/issues/900)) - ([d2367f4](https://github.com/n0-computer/noq/commit/d2367f41c7342fcd3e8d620749a66dc370d731eb))
 - Update issue template checkboxes ([#897](https://github.com/n0-computer/noq/issues/897)) - ([bb1c63e](https://github.com/n0-computer/noq/commit/bb1c63ee620b622281bfad8330b9a5a14e73372a))
+- Release - ([c7b87d5](https://github.com/n0-computer/noq/commit/c7b87d5843c2335c8a15b21324fb4fce99572ed8))
 
 ### Deps
 
