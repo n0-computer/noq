@@ -13,7 +13,6 @@ use core::{
     fmt, mem,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
-    ops::Not as _,
 };
 use std::io;
 
