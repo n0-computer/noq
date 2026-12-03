@@ -338,7 +338,7 @@ fn client_stateless_reset() {
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
 }
 
-/// Setups a pair of connected endpoints, with the server having sent a stateless reset.
+/// Sets up a pair of connected endpoints, with the server having sent a stateless reset.
 ///
 /// The pair, client channel and the datagram with the stateless reset are returned. The
 /// stateless reset is not being delivered to the client yet, this is for the caller to do.
