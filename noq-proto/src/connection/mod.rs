@@ -4441,9 +4441,8 @@ impl Connection {
                     ..
                 }) => {
                     if !self.state.is_drained() {
-                        // Only set a new error code if it was not yet closed.
-                        let error = self.state.is_closed().not().then_some(conn_err);
-                        self.state.move_to_drained(error, &mut self.endpoint_events);
+                        self.state
+                            .move_to_drained(Some(conn_err), &mut self.endpoint_events);
                     }
                 }
                 ConnectionError::TimedOut => {
