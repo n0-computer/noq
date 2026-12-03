@@ -464,6 +464,39 @@ async fn zero_rtt() {
     endpoint.wait_all_draining().await;
 }
 
+/// `authenticated()` reports a completed handshake even if the connection has closed since,
+/// matching what `Connecting` reports for the same connection.
+#[tokio::test]
+async fn authenticated_after_close() -> TestResult {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+
+    let server = {
+        let endpoint = endpoint.clone();
+        tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await?;
+            conn.closed().await;
+            Ok::<_, ConnectionError>(conn)
+        })
+    };
+
+    let client_conn = endpoint
+        .connect(endpoint.local_addr()?, "localhost")?
+        .await?;
+    client_conn.close(0u32.into(), b"done");
+
+    let server_conn = server.await??;
+    assert!(matches!(
+        server_conn.close_reason(),
+        Some(ConnectionError::ApplicationClosed(_))
+    ));
+    server_conn.authenticated().await?;
+    client_conn.authenticated().await?;
+
+    endpoint.wait_all_draining().await;
+    Ok(())
+}
+
 #[test]
 #[cfg_attr(
     any(target_os = "solaris", target_os = "illumos"),
