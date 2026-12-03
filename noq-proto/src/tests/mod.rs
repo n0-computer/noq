@@ -694,9 +694,10 @@ fn congestion() {
 fn full_initial_window() {
     let _guard = subscribe();
 
-    // Keep `current_mtu` pinned to `INITIAL_MTU`, which the default initial window of 12000 bytes
-    // is an exact multiple of, so that the window can be filled precisely.
-    let mut pair = ConnPair::builder().disable_mtud_discovery().connect();
+    // Without MTU discovery `current_mtu` stays at `INITIAL_MTU`, which the default initial
+    // window of 12000 bytes is an exact multiple of, so that the window can be filled
+    // precisely.
+    let mut pair = ConnPair::builder().connect();
     assert_eq!(pair.conn(Client).bytes_in_flight(), 0);
     let window = pair.conn(Client).congestion_window();
     let mtu = u64::from(INITIAL_MTU);
@@ -5201,7 +5202,7 @@ fn timely_graceful_close() {
 #[test]
 fn initial_tail_loss_probe() {
     let _guard = subscribe();
-    let (mut pair, client_cfg) = ConnPair::builder().disable_mtud_discovery().build_pair();
+    let (mut pair, client_cfg) = ConnPair::builder().build_pair();
 
     pair.begin_connect(client_cfg);
     pair.step();

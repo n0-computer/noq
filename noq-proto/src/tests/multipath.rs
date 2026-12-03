@@ -464,16 +464,13 @@ fn open_path_validation_fails_server_side() -> TestResult {
     let _guard = subscribe();
     let client_addr_two = "[::1:2]:1".parse()?;
     let server_addr_two = "[::2:2]:1".parse()?;
-    let mut builder = ConnPair::builder()
-        .enable_multipath()
-        .disable_mtud_discovery()
-        .with_routes(
-            // server_addr_two can send to client_addr_two, but the reverse is broken.
-            ManyToManyRouting::from_routes(
-                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
-                [(Pair::SERVER_ADDR, 0), (server_addr_two, 0)],
-            ),
-        );
+    let mut builder = ConnPair::builder().enable_multipath().with_routes(
+        // server_addr_two can send to client_addr_two, but the reverse is broken.
+        ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 0)],
+        ),
+    );
     builder
         .server_transport_cfg
         .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
@@ -525,16 +522,13 @@ fn open_path_validation_fails_client_side() -> TestResult {
     let _guard = subscribe();
     let client_addr_two = "[::1:2]:1".parse()?;
     let server_addr_two = "[::2:2]:1".parse()?;
-    let mut builder = ConnPair::builder()
-        .enable_multipath()
-        .disable_mtud_discovery()
-        .with_routes(
-            // client_addr_two can send to server_addr_two, but the reverse is broken.
-            ManyToManyRouting::from_routes(
-                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 0)],
-                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
-            ),
-        );
+    let mut builder = ConnPair::builder().enable_multipath().with_routes(
+        // client_addr_two can send to server_addr_two, but the reverse is broken.
+        ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 0)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+        ),
+    );
     builder
         .server_transport_cfg
         .default_path_max_idle_timeout(Some(Duration::from_secs(30)));
@@ -873,6 +867,7 @@ fn mtud_on_two_paths() -> TestResult {
     let _guard = subscribe();
 
     let mut builder = ConnPair::builder()
+        .enable_mtud()
         .with_mtu(1200) // Start with a small MTU
         .enable_multipath();
     builder.server_transport_cfg.max_idle_timeout = None;
@@ -2436,7 +2431,6 @@ fn test_peer_may_probe() -> TestResult {
     let builder = ConnPair::builder()
         .enable_multipath()
         .enable_nat_traversal()
-        .disable_mtud_discovery()
         .with_routes(SimpleFirewallRouting::new());
     let server_cfg = ServerConfig {
         transport: Arc::new(builder.server_transport_cfg.clone()),
@@ -2476,10 +2470,7 @@ fn test_peer_may_probe() -> TestResult {
 #[test]
 fn path_open_challenge_lost() -> TestResult {
     let _guard = subscribe();
-    let mut pair = ConnPair::builder()
-        .enable_multipath()
-        .disable_mtud_discovery()
-        .connect();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
 
     info!("opening path");
     let server_addr = pair.routes.public_server_addr();
@@ -2573,7 +2564,8 @@ fn paths_blocked_retransmission() -> TestResult {
     assert_eq!(pair.stats(Client).frame_tx.paths_blocked, 1);
     pair.server.inbound.clear(); // We drop the PATHS_BLOCKED frame
     pair.drive();
-    assert_eq!(pair.stats(Client).frame_tx.paths_blocked, 2);
+    // The lost frame is retransmitted on PTO, where both probe packets may carry it.
+    assert!(pair.stats(Client).frame_tx.paths_blocked >= 2);
     Ok(())
 }
 
