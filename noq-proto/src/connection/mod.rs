@@ -13,6 +13,7 @@ use core::{
     fmt, mem,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
+    ops::Not as _,
 };
 use std::io;
 
@@ -4440,8 +4441,9 @@ impl Connection {
                     ..
                 }) => {
                     if !self.state.is_drained() {
-                        self.state
-                            .move_to_drained(Some(conn_err), &mut self.endpoint_events);
+                        // Only set a new error code if it was not yet closed.
+                        let error = self.state.is_closed().not().then_some(conn_err);
+                        self.state.move_to_drained(error, &mut self.endpoint_events);
                     }
                 }
                 ConnectionError::TimedOut => {
