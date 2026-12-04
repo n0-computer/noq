@@ -44,10 +44,12 @@ impl AckFrequencyState {
         // Use the peer's max_ack_delay if no custom max_ack_delay was provided in the config
         let min_ack_delay =
             Duration::from_micros(peer_params.min_ack_delay.map_or(0, |x| x.into()));
+        // The peer's min_ack_delay can exceed the RTT bound, and `clamp` panics then.
         config
             .max_ack_delay
             .unwrap_or(self.peer_max_ack_delay)
-            .clamp(min_ack_delay, rtt.max(MIN_AUTOMATIC_ACK_DELAY))
+            .min(rtt.max(MIN_AUTOMATIC_ACK_DELAY))
+            .max(min_ack_delay)
     }
 
     /// Returns the `max_ack_delay` for the purposes of calculating the PTO
@@ -155,3 +157,27 @@ const MAX_RTT_ERROR: f32 = 0.2;
 /// extension and an explicit max ACK delay is not configured.
 // Keep in sync with `AckFrequencyConfig::max_ack_delay` documentation
 const MIN_AUTOMATIC_ACK_DELAY: Duration = Duration::from_millis(25);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_delay_respects_peer_min_ack_delay_above_rtt() {
+        let peer_min_ack_delay = Duration::from_secs(16);
+        let peer_params = TransportParameters {
+            max_ack_delay: VarInt(16_383),
+            min_ack_delay: Some(VarInt(16_000_000)),
+            ..TransportParameters::default()
+        };
+        let state = AckFrequencyState::new(Duration::from_millis(16_383));
+
+        let delay = state.candidate_max_ack_delay(
+            Duration::from_millis(333),
+            &AckFrequencyConfig::default(),
+            &peer_params,
+        );
+
+        assert!(delay >= peer_min_ack_delay);
+    }
+}
