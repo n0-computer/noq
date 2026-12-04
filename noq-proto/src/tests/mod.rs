@@ -5817,3 +5817,49 @@ fn close_in_first_packet_drains_after_close_timer() {
     conn.handle_timeout(deadline);
     assert!(conn.is_drained());
 }
+
+/// A client that closes before sending anything else puts only `CONNECTION_CLOSE` in its first
+/// Initial. The server connection created from it must drain after the close timer, not linger
+/// until the idle timeout, and report the client's close reason.
+#[test]
+fn client_close_in_first_packet_drains_server_after_close_timer() {
+    let _guard = subscribe();
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+    let mut server_config = server_config();
+    Arc::get_mut(&mut server_config.transport)
+        .unwrap()
+        .max_idle_timeout(Some(IDLE_TIMEOUT.try_into().unwrap()));
+    let mut pair = Pair::new(Default::default(), server_config);
+
+    let client_ch = pair.begin_connect(client_config());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(42), Bytes::from_static(b"bye"));
+    pair.drive_client();
+    pair.drive_server();
+
+    let server_ch = pair.server.assert_accept();
+    let conn = pair.server_conn_mut(server_ch);
+    assert!(conn.is_draining());
+    // During the handshake an application close is sent as a transport APPLICATION_ERROR.
+    assert_matches!(
+        conn.poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ConnectionClosed(ConnectionClose {
+                error_code: TransportErrorCode::APPLICATION_ERROR,
+                ..
+            })
+        })
+    );
+
+    let deadline = conn
+        .poll_timeout()
+        .expect("a draining connection must have a deadline");
+    assert!(
+        deadline < now + IDLE_TIMEOUT,
+        "connection must drain on the close timer, not the idle timeout"
+    );
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+    assert_matches!(conn.poll(), None);
+}
