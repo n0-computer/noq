@@ -818,7 +818,7 @@ impl RttEstimator {
         self.smoothed.unwrap_or(self.latest)
     }
 
-    /// Whether an RTT has been measured, or [`Self::get`] is still the initial RTT
+    /// Whether an RTT has been measured, or [`Self::get`] is still the initial RTT.
     pub(crate) fn has_sample(&self) -> bool {
         self.smoothed.is_some()
     }

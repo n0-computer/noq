@@ -1,5 +1,7 @@
 //! Pacing of packet transmissions.
 
+use core::cmp;
+
 use crate::congestion::ControllerMetrics;
 use crate::{Duration, Instant, math};
 
@@ -250,30 +252,24 @@ fn rate_capacity(pacing_rate: u64, mtu: u16) -> u64 {
 
 /// Calculates a pacer capacity for a certain window and RTT, which imply a rate
 ///
-/// Until the path has an RTT sample, `smoothed_rtt` is the configured initial
-/// RTT (333 ms by default, RFC 9002 section 6.2.2), a value for timers rather
-/// than a measurement. A slow path is then not something known, and the burst
-/// may be the congestion window, the initial window at that point, as RFC 9002
-/// section 7.7 allows. Limiting it by [`MAX_BURST_INTERVAL`] of the initial
-/// RTT instead allowed a single datagram, and refilled at a datagram per
-/// ~27 ms: a ClientHello that takes two datagrams (any with an ML-KEM key
-/// share) had its second held until the server's acknowledgement or that
-/// timer, and a server's first flight after its first datagram the same way.
-/// (A controller that reports a pacing rate never comes here: BBRv3 starts
-/// from a 1 ms nominal RTT, so its first flight leaves in one burst too.)
+/// Until the path has an RTT sample, `smoothed_rtt` is the configured initial RTT (RFC 9002
+/// section 6.2.2), a value for timers rather than a measurement. The burst may then be the
+/// congestion window, which is the initial window at that point, as RFC 9002 section 7.7 allows,
+/// bounded by [`MIN_BURST_SIZE`] and [`MAX_BURST_SIZE`].
 fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16, rtt_sampled: bool) -> u64 {
     let rtt = smoothed_rtt.as_nanos().max(1);
     let rate = u64::try_from(window as u128 * 1_000_000_000 / rtt).unwrap_or(u64::MAX);
-    if !rtt_sampled {
+    if rtt_sampled {
+        rate_capacity(rate, mtu)
+    } else {
         let mtu = u64::from(mtu);
         let target_capacity =
             ((rate as u128 * TARGET_BURST_INTERVAL.as_nanos()) / 1_000_000_000) as u64;
-        return Ord::min(
+        cmp::min(
             target_capacity.clamp(MIN_BURST_SIZE * mtu, MAX_BURST_SIZE * mtu),
-            Ord::max(window, mtu),
-        );
+            cmp::max(window, mtu),
+        )
     }
-    rate_capacity(rate, mtu)
 }
 
 /// Clamps the window to limit the sending rate to `max_bytes_per_second`.
