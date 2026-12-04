@@ -4012,16 +4012,8 @@ impl Connection {
             &mut qlog,
         )?;
         self.qlog.emit_packet_received(qlog, now);
-
-        // The first packet may already close the connection, e.g. via a CONNECTION_CLOSE
-        // frame. In that case, clean up, arm the close timer as `handle_packet` does on
-        // closing, and skip any remaining coalesced packets.
-        if self.state.is_closed() {
-            self.close_common();
-            if !self.state.is_drained() {
-                self.set_close_timer(now);
-            }
-        } else if let Some(data) = remaining {
+        self.finish_packet(now, network_path, path_id, Ok(()), false, false);
+        if let Some(data) = remaining {
             self.handle_coalesced(now, network_path, path_id, ecn, data);
         }
 
@@ -4476,6 +4468,19 @@ impl Connection {
             }
         };
 
+        self.finish_packet(now, network_path, path_id, result, was_closed, was_drained);
+    }
+
+    /// Applies the state transitions that follow processing a packet.
+    fn finish_packet(
+        &mut self,
+        now: Instant,
+        network_path: FourTuple,
+        path_id: PathId,
+        result: Result<(), ConnectionError>,
+        was_closed: bool,
+        was_drained: bool,
+    ) {
         // State transitions for error cases
         if let Err(conn_err) = result {
             match conn_err {
