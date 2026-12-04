@@ -31,6 +31,6 @@ fn main() {
         apple_slow: { all(apple, not(feature = "fast-apple-datapath")) },
         wasm_browser: { all(target_family = "wasm", target_os = "unknown") },
         // Platforms that lack advanced socket APIs (cmsg, recvmmsg, etc.)
-        posix_minimal: { any(target_os = "espidf", target_os = "wasi") },
+        posix_minimal: { any(target_os = "espidf", target_os = "wasi", target_os = "fuchsia") },
     }
 }

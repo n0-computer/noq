@@ -138,6 +138,55 @@ jobs:
             . "$HOME/.cargo/env"
             cargo build --locked --all-targets && cargo test --locked && cargo test --locked -- --ignored stress && cargo test --locked -p noq-udp --benches
 
+  test-fuchsia:
+    # noq-udp's tests on a Fuchsia emulator (x64, KVM), each test executable
+    # as a test component; see fuchsia-run-tests-on-emulator.sh
+    timeout-minutes: 45
+    name: test noq-udp on fuchsia
+    runs-on: ubuntu-latest
+    env:
+      FUCHSIA_SDK_VERSION: "34.20261204.5.1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-fuchsia
+
+      - name: Download the Fuchsia SDK
+        run: |
+          sdk="$RUNNER_TEMP/fuchsia-sdk"
+          curl -sSfL -o "$RUNNER_TEMP/sdk.zip" \
+            "https://chrome-infra-packages.appspot.com/dl/fuchsia/sdk/core/linux-amd64/+/version:$FUCHSIA_SDK_VERSION"
+          # The x64 tools, sysroot and libraries are enough; the rest is most of its 9 GB.
+          # The emulator is aemu_internal (it boots with qemu_uefi_internal's firmware), so
+          # qemu_internal is left out as well.
+          unzip -q "$RUNNER_TEMP/sdk.zip" -d "$sdk" \
+            -x 'obj/*' 'packages/*' 'arch/arm64/*' 'arch/riscv64/*' 'tools/arm64/*' 'tools/x64/qemu_internal/*'
+          rm "$RUNNER_TEMP/sdk.zip"
+          echo "FUCHSIA_SDK=$sdk" >>"$GITHUB_ENV"
+          echo "RUSTFLAGS=$RUSTFLAGS -Lnative=$sdk/arch/x64/sysroot/lib -Lnative=$sdk/arch/x64/lib" >>"$GITHUB_ENV"
+
+      - name: Build noq-udp's tests for Fuchsia
+        run: cargo test --locked -p noq-udp --target x86_64-unknown-fuchsia --no-run
+
+      - name: Enable KVM group perms
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run noq-udp's tests on the Fuchsia emulator
+        env:
+          FUCHSIA_WORK: ${{ runner.temp }}/fx
+        run: |
+          tests=$(cargo test --locked -p noq-udp --target x86_64-unknown-fuchsia --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .profile.test) | .executable')
+          .github/workflows/fuchsia-run-tests-on-emulator.sh $tests
+
   features:
     name: Feature powerset check
     timeout-minutes: 60
@@ -177,7 +226,7 @@ jobs:
 
   notify:
     timeout-minutes: 45
-    needs: [proptests, test-freebsd, build-solaris, test-illumos, features]
+    needs: [proptests, test-freebsd, build-solaris, test-illumos, test-fuchsia, features]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
@@ -191,10 +240,11 @@ jobs:
           freebsd_result=$(echo "$NEEDS_JSON" | jq -r '.["test-freebsd"].result')
           solaris_result=$(echo "$NEEDS_JSON" | jq -r '.["build-solaris"].result')
           illumos_result=$(echo "$NEEDS_JSON" | jq -r '.["test-illumos"].result')
+          fuchsia_result=$(echo "$NEEDS_JSON" | jq -r '.["test-fuchsia"].result')
           features_result=$(echo "$NEEDS_JSON" | jq -r '.features.result')
 
           # Check if any failed
-          if [ "$proptests_result" = "failure" ] || [ "$freebsd_result" = "failure" ] || [ "$solaris_result" = "failure" ] || [ "$illumos_result" = "failure" ] || [ "$features_result" = "failure" ]; then
+          if [ "$proptests_result" = "failure" ] || [ "$freebsd_result" = "failure" ] || [ "$solaris_result" = "failure" ] || [ "$illumos_result" = "failure" ] || [ "$fuchsia_result" = "failure" ] || [ "$features_result" = "failure" ]; then
             echo "TESTS_RESULT=failure" >>"$GITHUB_ENV"
           else
             echo "TESTS_RESULT=success" >>"$GITHUB_ENV"
@@ -206,6 +256,7 @@ jobs:
           [ "$freebsd_result" = "failure" ] && details="${details}- FreeBSD tests failed\n"
           [ "$solaris_result" = "failure" ] && details="${details}- Solaris build failed\n"
           [ "$illumos_result" = "failure" ] && details="${details}- Illumos tests failed\n"
+          [ "$fuchsia_result" = "failure" ] && details="${details}- Fuchsia tests failed\n"
           [ "$features_result" = "failure" ] && details="${details}- Feature powerset check failed\n"
 
           echo "FAILURE_DETAILS<<EOF" >>"$GITHUB_ENV"
