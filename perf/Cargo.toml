@@ -15,6 +15,8 @@ path = "src/bin/perf.rs"
 default = ["json-output"]
 # Allow for json output from the perf client
 json-output = ["serde", "serde_json"]
+# Use mimalloc as the global allocator, for builds whose system allocator is slow, such as musl
+mimalloc = ["dep:mimalloc"]
 # Enable qlog support
 qlog = ["noq/qlog"]
 # Enable tokio-console https://github.com/tokio-rs/console
@@ -30,6 +32,7 @@ bytes = { workspace = true }
 clap = { workspace = true }
 console-subscriber = { version = "0.5.0", features = ["parking_lot"], optional = true }
 hdrhistogram = { workspace = true }
+mimalloc = { version = "0.1", optional = true, default-features = false }
 noq = { package = "noq", path = "../noq" }
 noq-proto = { package = "noq-proto", path = "../noq-proto" }
 rcgen = { workspace = true }
@@ -37,7 +40,7 @@ rustls = { workspace = true }
 serde = { workspace = true, optional = true  }
 serde_json = { workspace = true, optional = true }
 socket2 = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "signal", "net"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "net"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

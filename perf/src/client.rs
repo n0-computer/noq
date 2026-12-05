@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -11,7 +12,7 @@ use bytes::Bytes;
 use clap::Parser;
 use noq::{TokioRuntime, crypto::rustls::QuicClientConfig};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, task::JoinSet};
 use tracing::{debug, error, info};
 
 use crate::{
@@ -40,6 +41,12 @@ pub struct Opt {
     /// Number of bidirectional requests to maintain concurrently
     #[clap(long, default_value = "1")]
     bi_requests: u64,
+    /// Load both directions at once on every connection
+    ///
+    /// Runs the bidirectional requests twice in parallel: once uploading `--upload-size` without
+    /// a download, and once downloading `--download-size` without an upload.
+    #[clap(long)]
+    bidi: bool,
     /// Number of bytes to request
     ///
     /// This can use SI suffixes for sizes. For example, 1M will transfer
@@ -56,8 +63,15 @@ pub struct Opt {
     #[clap(long, default_value = "60")]
     duration: u64,
     /// The interval in seconds at which stats are reported
+    ///
+    /// The stats include the total throughput of all connections in the last interval.
     #[clap(long, default_value = "1")]
     interval: u64,
+    /// Number of connections, each from its own socket
+    ///
+    /// Each connection maintains the requests above.
+    #[clap(long, default_value = "1")]
+    connections: NonZeroUsize,
     /// File path to output JSON statistics to. If the file is '-', stdout will be used
     #[cfg(feature = "json-output")]
     #[clap(long)]
@@ -96,12 +110,8 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     info!("local addr {:?}", bind_addr);
 
-    let socket = opt.common.bind_socket(bind_addr)?;
-
     let mut endpoint_cfg = noq::EndpointConfig::default();
     endpoint_cfg.max_udp_payload_size(opt.common.max_udp_payload_size)?;
-
-    let endpoint = noq::Endpoint::new(endpoint_cfg, None, socket, Arc::new(TokioRuntime))?;
 
     let default_provider = rustls::crypto::ring::default_provider();
     let provider = Arc::new(rustls::crypto::CryptoProvider {
@@ -135,30 +145,62 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     let stream_stats = OpenStreamStats::default();
 
-    let connection = endpoint
-        .connect_with(config, addr, host_name)?
-        .await
-        .context("connecting")?;
+    let mut endpoints = Vec::new();
+    let mut connections = Vec::new();
+    for _ in 0..opt.connections.get() {
+        let socket = opt.common.bind_socket(bind_addr)?;
+        let endpoint =
+            noq::Endpoint::new(endpoint_cfg.clone(), None, socket, Arc::new(TokioRuntime))?;
+        let connection = endpoint
+            .connect_with(config.clone(), addr, host_name)?
+            .await
+            .context("connecting")?;
+        endpoints.push(endpoint);
+        connections.push(connection);
+    }
 
-    info!("established");
+    info!("established {} connections", connections.len());
 
-    let drive_fut = async {
-        tokio::try_join!(
-            drive_uni(
-                connection.clone(),
-                stream_stats.clone(),
-                opt.uni_requests,
-                opt.upload_size,
-                opt.download_size
-            ),
-            drive_bi(
+    let mut drivers = JoinSet::new();
+    for connection in &connections {
+        if opt.bidi {
+            // An upload-only and a download-only loop, so both directions run at once.
+            drivers.spawn(drive_bi(
                 connection.clone(),
                 stream_stats.clone(),
                 opt.bi_requests,
                 opt.upload_size,
-                opt.download_size
-            )
-        )
+                0,
+            ));
+            drivers.spawn(drive_bi(
+                connection.clone(),
+                stream_stats.clone(),
+                opt.bi_requests,
+                0,
+                opt.download_size,
+            ));
+            continue;
+        }
+        drivers.spawn(drive_uni(
+            connection.clone(),
+            stream_stats.clone(),
+            opt.uni_requests,
+            opt.upload_size,
+            opt.download_size,
+        ));
+        drivers.spawn(drive_bi(
+            connection.clone(),
+            stream_stats.clone(),
+            opt.bi_requests,
+            opt.upload_size,
+            opt.download_size,
+        ));
+    }
+    let drive_fut = async {
+        while let Some(result) = drivers.join_next().await {
+            result??;
+        }
+        anyhow::Ok(())
     };
 
     let mut stats = Stats::default();
@@ -180,7 +222,9 @@ pub async fn run(opt: Opt) -> Result<()> {
                 if allow_table_output {
                     stats.print();
                     if opt.common.conn_stats {
-                        println!("{:?}\n", connection.stats());
+                        for connection in &connections {
+                            println!("{:?}\n", connection.stats());
+                        }
                     }
                 }
             }
@@ -192,16 +236,22 @@ pub async fn run(opt: Opt) -> Result<()> {
         _ = stats_fut => {}
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down");
-            connection.close(0u32.into(), b"interrupted");
+            for connection in &connections {
+                connection.close(0u32.into(), b"interrupted");
+            }
         }
         // Add a small duration so the final interval can be reported
         _ = tokio::time::sleep(Duration::from_secs(opt.duration) + Duration::from_millis(200)) => {
             info!("shutting down");
-            connection.close(0u32.into(), b"done");
+            for connection in &connections {
+                connection.close(0u32.into(), b"done");
+            }
         }
     }
 
-    endpoint.wait_all_draining().await;
+    for endpoint in &endpoints {
+        endpoint.wait_all_draining().await;
+    }
 
     #[cfg(feature = "json-output")]
     if let Some(path) = opt.json {
