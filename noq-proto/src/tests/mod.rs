@@ -47,7 +47,7 @@ use crate::{
 mod util;
 pub(crate) use util::subscribe;
 use util::{
-    CERTIFIED_KEY, ConnPair, DEFAULT_MTU, IncomingConnectionBehavior, Pair, client_config,
+    CERTIFIED_KEY, ConnPair, DEFAULT_MTU, Inbound, IncomingConnectionBehavior, Pair, client_config,
     client_config_with_certs, client_config_with_deterministic_pns, client_crypto_with_alpn,
     server_config, server_config_with_cert, server_crypto_with_alpn, validate_incoming,
 };
@@ -334,12 +334,96 @@ fn client_stateless_reset() {
     );
     info!("resetting");
     pair.drive();
+    assert!(pair.server_conn_mut(server_ch).is_drained());
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+}
+
+/// Sets up a pair of connected endpoints, with the server having sent a stateless reset.
+///
+/// The pair, client channel and the datagram with the stateless reset are returned. The
+/// stateless reset is not being delivered to the client yet, this is for the caller to do.
+fn setup_reset_pair() -> (Pair, ConnectionHandle, Inbound) {
+    let mut key_material = vec![0; 64];
+    rand::rng().fill_bytes(&mut key_material);
+    let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &key_material);
+    let mut endpoint_config = EndpointConfig::new(Arc::new(reset_key));
+    endpoint_config.cid_generator(Arc::new(move || {
+        Box::new(HashedConnectionIdGenerator::from_key(0))
+    }));
+    let endpoint_config = Arc::new(endpoint_config);
+
+    let mut pair = Pair::new(endpoint_config.clone(), server_config());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    info!("swapping out server endpoint");
+    let endpoint_without_state =
+        Endpoint::new(endpoint_config, Some(Arc::new(server_config())), true);
+    let server_endpoint = mem::replace(&mut pair.server.endpoint, endpoint_without_state);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    let (_, reset_dgram) = pair
+        .client
+        .inbound
+        .pop_first()
+        .expect("server should have sent a stateless reset");
+    pair.client.inbound.clear();
+    info!("intercepted stateless reset datagram, swapping server endpoint back");
+    pair.server.endpoint = server_endpoint;
+
+    let now = pair.time;
+    pair.server_conn_mut(server_ch)
+        .close(now, VarInt(42), Bytes::from_static(b"bye"));
+    pair.drive_server();
+    pair.drive_client();
+    assert!(pair.client_conn_mut(client_ch).is_closed());
+    assert!(!pair.client_conn_mut(client_ch).is_drained());
+
+    (pair, client_ch, reset_dgram)
+}
+
+#[test]
+fn stateless_reset_while_draining_keeps_close_reason() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, stateless_reset) = setup_reset_pair();
+
+    info!("delivering stateless reset to client");
+    pair.client.inbound.push(pair.time, stateless_reset);
+    pair.drive_client();
+
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(conn.is_drained());
     assert_matches!(
-        pair.server_conn_mut(server_ch).poll(),
+        conn.poll(),
         Some(Event::ConnectionLost {
-            reason: ConnectionError::Reset
+            reason: ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: VarInt(42),
+                ..
+            })
         })
     );
+    assert_matches!(conn.poll(), None);
+}
+
+#[test]
+fn stateless_reset_after_close_read_emits_no_event() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, stateless_reset) = setup_reset_pair();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::ApplicationClosed(_)
+        })
+    );
+
+    info!("delivering stateless reset to client");
+    pair.client.inbound.push(pair.time, stateless_reset);
+    pair.drive_client();
+
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(conn.is_drained());
+    assert_matches!(conn.poll(), None);
 }
 
 /// Verify that stateless resets are rate-limited
