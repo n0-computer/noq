@@ -37,7 +37,7 @@ use crate::{
     MultipathNotNegotiated, NetworkChangeHint, PathAbandonReason, PathError, PathId, PathStats,
     PathStatus, RecvStream, SendStream, ServerConfig, SetPathStatusError, Side, StreamId, Streams,
     SystemTime, TokenLog, TokenReuseError, Transmit, TransportConfig, VarInt,
-    congestion::Controller, n0_nat_traversal,
+    config::MtuDiscoveryConfig, congestion::Controller, n0_nat_traversal,
 };
 
 pub(super) const DEFAULT_MTU: usize = 1452;
@@ -549,6 +549,7 @@ impl Default for ConnPairBuilder {
         let mut transport_cfg = TransportConfig {
             // Assume a low-latency connection so pacing doesn't interfere with the test
             initial_rtt: Duration::from_millis(10),
+            mtu_discovery_config: None,
             ..Default::default()
         };
         #[cfg(feature = "qlog")]
@@ -607,10 +608,15 @@ impl ConnPairBuilder {
         self
     }
 
-    /// Disables MTUD discovery.
-    pub(super) fn disable_mtud_discovery(mut self) -> Self {
-        self.server_transport_cfg.mtu_discovery_config(None);
-        self.client_transport_cfg.mtu_discovery_config(None);
+    /// Enables MTU discovery.
+    ///
+    /// Most tests don't need MTU discovery and this adds more packets that flow between the
+    /// pairs, polluting the logs from what is relevant.
+    pub(super) fn enable_mtud(mut self) -> Self {
+        self.server_transport_cfg
+            .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
+        self.client_transport_cfg
+            .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
         self
     }
 
@@ -720,12 +726,9 @@ pub(super) struct ConnPair {
 }
 
 impl Default for ConnPair {
-    /// Uses the defaults from [`server_config`] and [`client_config`].
+    /// Uses the defaults from [`ConnPairBuilder`].
     fn default() -> Self {
-        let server_cfg = server_config();
-        let client_cfg = client_config();
-        let pair = Pair::new(Default::default(), server_cfg);
-        Self::connect_with(pair, client_cfg)
+        Self::builder().connect()
     }
 }
 

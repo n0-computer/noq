@@ -4,7 +4,7 @@ default-members = ["noq", "noq-proto", "noq-udp", "bench", "perf"]
 resolver = "2"
 
 [workspace.package]
-version = "1.5.0"
+version = "1.6.0"
 rust-version = "1.88"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -50,7 +50,6 @@ serde_json = "1"
 slab = "0.4.9"
 smol = "2"
 socket2 = ">=0.5, <0.7"
-sorted-index-buffer = { version = "0.2.0" }
 test-strategy = "0.4.3"
 thiserror = "2.0.3"
 tinyvec = { version = "1.10", features = ["alloc"] }

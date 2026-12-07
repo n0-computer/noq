@@ -8,9 +8,7 @@ use alloc::{sync::Arc, vec::Vec};
 use super::util::{
     BwLimitConfig, BwLimitedRouting, ConnPair, ConnPairBuilder, Pair, min_opt, subscribe,
 };
-use crate::{
-    Dir, Duration, Instant, PathId, Side::*, StreamId, WriteError, congestion::Bbr3Config,
-};
+use crate::{Dir, Duration, Instant, PathId, Side::*, StreamId, WriteError, congestion::Bbr3Config};
 
 /// One-way latency of the simulated links, for a 40 ms round trip.
 const ONE_WAY: Duration = Duration::from_millis(20);
@@ -24,20 +22,17 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 /// Returns a builder for a pair over a 40 ms link of `link_rate` bytes per second whose client
 /// uses BBRv3.
 fn bbr3_pair_builder(link_rate: u64) -> ConnPairBuilder {
-    let mut builder =
-        ConnPair::builder()
-            .disable_mtud_discovery()
-            .with_routes(BwLimitedRouting::new(
-                Pair::CLIENT_ADDR,
-                Pair::SERVER_ADDR,
-                Instant::now(),
-                BwLimitConfig {
-                    bytes_per_second: link_rate,
-                    buffer_size: 100 * 1500,
-                    marks_ce: false,
-                    latency: ONE_WAY,
-                },
-            ));
+    let mut builder = ConnPair::builder().with_routes(BwLimitedRouting::new(
+        Pair::CLIENT_ADDR,
+        Pair::SERVER_ADDR,
+        Instant::now(),
+        BwLimitConfig {
+            bytes_per_second: link_rate,
+            buffer_size: 100 * 1500,
+            marks_ce: false,
+            latency: ONE_WAY,
+        },
+    ));
     let mut bbr3 = Bbr3Config::default();
     // Reproducible probe timing.
     bbr3.probe_rng_seed([3; 16]);
