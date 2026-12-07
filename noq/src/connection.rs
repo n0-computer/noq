@@ -822,20 +822,28 @@ impl Connection {
     /// attacks after this succeeds, even for streams accepted or read during 0-RTT. For outgoing
     /// connections, streams opened after this succeeds will never be discarded by the server due to
     /// 0-RTT rejection.
+    ///
+    /// Also succeeds if the handshake completed and the connection has closed since. Fails only if
+    /// the connection was lost before the handshake completed.
     pub async fn authenticated(&self) -> Result<(), ConnectionError> {
         let notified = {
             let conn = self.0.state.lock("connected");
-            if let Some(e) = &conn.error {
-                return Err(e.clone());
-            }
+            // Success first: a connection that completed its handshake and closed since was
+            // still authenticated (as `Connecting` reports it).
             if conn.connected {
                 return Ok(());
+            }
+            if let Some(e) = &conn.error {
+                return Err(e.clone());
             }
             self.0.shared.connected.notified()
         };
         notified.await;
         let conn = self.0.state.lock("connected");
-        conn.error.clone().map_or(Ok(()), Err)
+        match &conn.error {
+            Some(e) if !conn.connected => Err(e.clone()),
+            _ => Ok(()),
+        }
     }
 
     /// Parameters negotiated during the handshake
