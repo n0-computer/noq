@@ -31,6 +31,9 @@ aws-lc-rs-fips = ["proto/aws-lc-rs-fips"]
 ring = ["proto/ring"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["proto/bloom"]
+# Provides `crypto::rustls::X25519MLKEM768`, a post-quantum hybrid key exchange group for
+# the `ring` crypto provider, with ML-KEM implemented in pure Rust.
+ring-ml-kem = ["proto/ring-ml-kem", "rustls", "ring"]
 # Records how long locks are held, and warns if they are held >= 1ms
 lock_tracking = []
 # Provides `ClientConfig::with_platform_verifier()` convenience method
@@ -57,7 +60,7 @@ rustls-aws-lc-rs = ["rustls", "aws-lc-rs"]
 # Don't rely on these whatsoever. They may disappear at any time.
 
 __rustls-post-quantum-test =  ["rustls/prefer-post-quantum", "rustls", "aws-lc-rs", "proto/__rustls-post-quantum-test"]
-__all_without_fips = ["lock_tracking", "aws-lc-rs", "rustls", "ring", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log", "bloom", "platform-verifier", "qlog", "fast-apple-datapath"]
+__all_without_fips = ["lock_tracking", "aws-lc-rs", "rustls", "ring", "ring-ml-kem", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log", "bloom", "platform-verifier", "qlog", "fast-apple-datapath"]
 
 [dependencies]
 async-io = { workspace = true, optional = true }

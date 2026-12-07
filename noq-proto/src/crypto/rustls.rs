@@ -27,6 +27,11 @@ use crate::{
     transport_parameters::TransportParameters,
 };
 
+#[cfg(feature = "ring-ml-kem")]
+mod x25519mlkem768;
+#[cfg(feature = "ring-ml-kem")]
+pub use x25519mlkem768::X25519MLKEM768;
+
 impl From<Side> for rustls::Side {
     fn from(s: Side) -> Self {
         match s {
