@@ -5622,11 +5622,11 @@
 <a href=#5622 id=5622 data-nosnippet>5622</a>    ///     resets `bw_shortterm` and re-seeds it from the still-stale-high `max_bw`, so per cycle
 <a href=#5623 id=5623 data-nosnippet>5623</a>    ///     it only steps down ~one `BETA`; the full collapse to the new rate is the filter's job,
 <a href=#5624 id=5624 data-nosnippet>5624</a>    ///     below.)
-<a href=#5625 id=5625 data-nosnippet>5625</a>    ///  2. The long-term `max_bw` is a max filter over `RS.delivery_rate` with one slot for each
-<a href=#5626 id=5626 data-nosnippet>5626</a>    ///     of the last two PROBE_BW cycles. The stale high sample only expires once the filter
-<a href=#5627 id=5627 data-nosnippet>5627</a>    ///     has advanced twice (`advance_max_bw_filter` runs once per cycle, when the probe's
-<a href=#5628 id=5628 data-nosnippet>5628</a>    ///     feedback ends). Then `get_max()` returns the recent ~low-rate samples and `max_bw`
-<a href=#5629 id=5629 data-nosnippet>5629</a>    ///     drops to the new 10 Mbit/s limit.
+<a href=#5625 id=5625 data-nosnippet>5625</a>    ///  2. The long-term `max_bw` is a max filter over `RS.delivery_rate` with one slot for each of
+<a href=#5626 id=5626 data-nosnippet>5626</a>    ///     the last two PROBE_BW cycles. The stale high sample only expires once the filter has
+<a href=#5627 id=5627 data-nosnippet>5627</a>    ///     advanced twice (`advance_max_bw_filter` runs once per cycle, when the probe's feedback
+<a href=#5628 id=5628 data-nosnippet>5628</a>    ///     ends). Then `get_max()` returns the recent ~low-rate samples and `max_bw` drops to the
+<a href=#5629 id=5629 data-nosnippet>5629</a>    ///     new 10 Mbit/s limit.
 <a href=#5630 id=5630 data-nosnippet>5630</a>    ///
 <a href=#5631 id=5631 data-nosnippet>5631</a>    /// Same bespoke single-bottleneck FIFO loop as A.15 (bandwidth changes mid-flight, which the
 <a href=#5632 id=5632 data-nosnippet>5632</a>    /// shared `Sim` can't express), inverted: start at 100 Mbit/s, then cut to 10 Mbit/s. A finite
