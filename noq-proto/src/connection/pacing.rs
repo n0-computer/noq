@@ -77,6 +77,7 @@ impl Pacer {
     ///
     /// The 5/4 ratio used here comes from the suggestion that N = 1.25 in the draft IETF RFC for
     /// QUIC.
+    ///
     /// `rtt_sampled` is whether the path has an RTT sample yet; until it has, `smoothed_rtt` is
     /// the configured initial RTT (see [`optimal_capacity`]).
     /// `controller_metrics` provides [`ControllerMetrics`] from the congestion controller used to
