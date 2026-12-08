@@ -11,6 +11,7 @@ use rustls::{
     },
     ffdhe_groups::FfdheGroup,
 };
+use zeroize::Zeroizing;
 
 const MLKEM768_ENCAPSULATION_KEY_LEN: usize = 1184;
 const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
@@ -52,6 +53,7 @@ impl SupportedKxGroup for HybridKxGroup {
         let x25519 = kx_group::X25519.start_and_complete(x25519_share)?;
 
         let (ciphertext, ml_kem_secret) = ml_kem_768.encapsulate();
+        let ml_kem_secret = Zeroizing::new(ml_kem_secret);
 
         Ok(CompletedKeyExchange {
             group: self.name(),
@@ -82,10 +84,11 @@ struct HybridKx {
 impl ActiveKeyExchange for HybridKx {
     fn complete(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, Error> {
         let (ml_kem_share, x25519_share) = split_share(server_share, MLKEM768_CIPHERTEXT_LEN)?;
-        let ml_kem_secret = self
-            .ml_kem_768
-            .decapsulate_slice(ml_kem_share)
-            .map_err(|_| INVALID_KEY_SHARE)?;
+        let ml_kem_secret = Zeroizing::new(
+            self.ml_kem_768
+                .decapsulate_slice(ml_kem_share)
+                .map_err(|_| INVALID_KEY_SHARE)?,
+        );
         let x25519_secret = self.x25519.complete(x25519_share)?;
 
         Ok(combine(&ml_kem_secret, &x25519_secret))
