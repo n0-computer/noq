@@ -31,6 +31,9 @@ aws-lc-rs-fips = ["proto/aws-lc-rs-fips"]
 ring = ["proto/ring"]
 # Enables BloomTokenLog, and uses it by default
 bloom = ["proto/bloom"]
+# Provides `crypto::rustls::X25519MLKEM768`, a post-quantum hybrid key exchange group for
+# the `ring` crypto provider, with ML-KEM implemented in pure Rust.
+ring-ml-kem = ["proto/ring-ml-kem", "rustls", "ring"]
 # Records how long locks are held, and warns if they are held >= 1ms
 lock_tracking = []
 # Provides `ClientConfig::with_platform_verifier()` convenience method
@@ -57,7 +60,7 @@ rustls-aws-lc-rs = ["rustls", "aws-lc-rs"]
 # Don't rely on these whatsoever. They may disappear at any time.
 
 __rustls-post-quantum-test =  ["rustls/prefer-post-quantum", "rustls", "aws-lc-rs", "proto/__rustls-post-quantum-test"]
-__all_without_fips = ["lock_tracking", "aws-lc-rs", "rustls", "ring", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log", "bloom", "platform-verifier", "qlog", "fast-apple-datapath"]
+__all_without_fips = ["lock_tracking", "aws-lc-rs", "rustls", "ring", "ring-ml-kem", "runtime-tokio", "runtime-smol", "tracing-log", "rustls-log", "bloom", "platform-verifier", "qlog", "fast-apple-datapath"]
 
 [dependencies]
 async-io = { workspace = true, optional = true }
@@ -65,7 +68,7 @@ bytes = { workspace = true }
 derive_more = { workspace = true }
 futures-io = { workspace = true, optional = true }
 pin-project-lite = { workspace = true }
-proto = { package = "noq-proto", path = "../noq-proto", version = "1.3.0", default-features = false }
+proto = { package = "noq-proto", path = "../noq-proto", version = "1.6.0", default-features = false }
 rustc-hash = { workspace = true }
 rustls = { workspace = true, optional = true }
 smol = { workspace = true, optional = true }
@@ -73,7 +76,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { version = "0.1.15", features = ["sync"] }
 tracing =  { workspace = true }
-udp = { package = "noq-udp", path = "../noq-udp", version = "1.3.0", default-features = false, features = ["tracing"] }
+udp = { package = "noq-udp", path = "../noq-udp", version = "1.6.0", default-features = false, features = ["tracing"] }
 
 # Fix minimal dependencies for indirect deps. cfg(false) avoid being
 # flagged by cargo::unused_dependencies but does get used for version
