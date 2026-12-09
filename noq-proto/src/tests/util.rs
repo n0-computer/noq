@@ -521,7 +521,7 @@ impl Connection {
 /// A builder for [`ConnPair`], because there are too many with_* methods.
 ///
 /// Long-term we should probably aim to remove all the other constructors.
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub(super) struct ConnPairBuilder {
     latency: Option<Duration>,
     mtu: Option<usize>,
@@ -530,6 +530,10 @@ pub(super) struct ConnPairBuilder {
     pub(super) server_endpoint_cfg: EndpointConfig,
     pub(super) client_endpoint_cfg: EndpointConfig,
     server_cfg: Option<ServerConfig>,
+    #[debug(skip)]
+    server_crypto: Option<QuicServerConfig>,
+    #[debug(skip)]
+    client_crypto: Option<QuicClientConfig>,
     routes: Option<Routing>,
     key_updates: bool,
 }
@@ -552,6 +556,8 @@ impl Default for ConnPairBuilder {
             server_endpoint_cfg: Default::default(),
             client_endpoint_cfg: Default::default(),
             server_cfg: None,
+            server_crypto: None,
+            client_crypto: None,
             routes: None,
             key_updates: false,
         }
@@ -634,6 +640,18 @@ impl ConnPairBuilder {
         self
     }
 
+    /// Sets the server's TLS configuration.
+    pub(super) fn with_server_crypto(mut self, crypto: QuicServerConfig) -> Self {
+        self.server_crypto = Some(crypto);
+        self
+    }
+
+    /// Sets the client's TLS configuration.
+    pub(super) fn with_client_crypto(mut self, crypto: QuicClientConfig) -> Self {
+        self.client_crypto = Some(crypto);
+        self
+    }
+
     /// Builds an unconnected [`Pair`] and corresponding [`ClientConfig`].
     ///
     /// This is useful if you want to construct a [`ConnPair`] while manually controlling
@@ -647,6 +665,8 @@ impl ConnPairBuilder {
             server_endpoint_cfg,
             client_endpoint_cfg,
             server_cfg,
+            server_crypto,
+            client_crypto,
             routes,
             key_updates,
         } = self;
@@ -656,14 +676,20 @@ impl ConnPairBuilder {
             server_transport_cfg.initial_key_phase_size(Some(u64::MAX));
         }
 
-        let server_cfg = server_cfg.unwrap_or(ServerConfig {
+        let mut server_cfg = server_cfg.unwrap_or(ServerConfig {
             transport: Arc::new(server_transport_cfg),
             ..server_config()
         });
-        let client_cfg = ClientConfig {
+        if let Some(crypto) = server_crypto {
+            server_cfg.crypto = Arc::new(crypto);
+        }
+        let mut client_cfg = ClientConfig {
             transport: Arc::new(client_transport_cfg),
             ..client_config()
         };
+        if let Some(crypto) = client_crypto {
+            client_cfg.crypto = Arc::new(crypto);
+        }
 
         let server = Endpoint::new(
             Arc::new(server_endpoint_cfg),
