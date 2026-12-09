@@ -32,7 +32,7 @@ ring = ["dep:ring", "rustls?/ring"] # TODO: Once released, we'll want to depend 
 bloom = ["dep:fastbloom"]
 # Provides `crypto::rustls::X25519MLKEM768`, a post-quantum hybrid key exchange group for
 # the `ring` crypto provider, with ML-KEM implemented in pure Rust.
-ring-ml-kem = ["dep:ml-kem", "rustls", "ring"]
+ring-ml-kem = ["dep:ml-kem", "dep:zeroize", "rustls", "ring"]
 # Enables rustls as the TLS implementation backend
 rustls = ["dep:rustls", "dep:aes-gcm"]
 # Provides `ClientConfig::with_platform_verifier()` convenience method
@@ -78,6 +78,7 @@ slab = { workspace = true }
 thiserror = { workspace = true }
 tinyvec = { workspace = true, features = ["alloc"] }
 tracing = { workspace = true }
+zeroize = { workspace = true, optional = true }
 
 # Feature flags & dependencies for wasm
 # wasm-bindgen is assumed for a wasm*-*-unknown target
