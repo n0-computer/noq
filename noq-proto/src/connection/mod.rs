@@ -4548,11 +4548,15 @@ impl Connection {
             // schedule such a packet. We should also fix this some day. This makes us
             // vulnerable to an attacker faking a migration at the right time and then we'd
             // be unable to send the CONNECTION_CLOSE to the real remote.
+            //
+            // While the Initial keys exist no migration is possible, so an unvalidated path
+            // is the original one and the anti-amplification limit bounds the close.
             if self
                 .paths
                 .get(&path_id)
                 .map(|p| {
-                    p.data.validated && p.data.network_path.is_probably_same_path(&network_path)
+                    (p.data.validated || self.crypto_state.has_keys(EncryptionLevel::Initial))
+                        && p.data.network_path.is_probably_same_path(&network_path)
                 })
                 .unwrap_or(false)
             {

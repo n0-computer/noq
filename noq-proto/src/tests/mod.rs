@@ -1175,6 +1175,126 @@ fn alpn_mismatch() {
 }
 
 #[test]
+fn alpn_mismatch_with_two_packet_hello() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).stats().udp_tx.datagrams >= 2);
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
+    );
+}
+
+#[test]
+fn alpn_mismatch_with_two_packet_hello_sends_unpadded_close() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.client.capture_inbound_packets = true;
+
+    pair.drive();
+    let close = pair
+        .client
+        .captured_packets
+        .iter()
+        .map(|packet| {
+            frame::Iter::new(Bytes::copy_from_slice(packet))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        })
+        .find(|frames| frames.iter().any(|f| matches!(f, Frame::Close(_))))
+        .unwrap();
+    assert!(!close.iter().any(|f| matches!(f, Frame::Padding)));
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
+    );
+}
+
+#[test]
+fn alpn_mismatch_with_two_packet_hello_and_lost_close() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+
+    while !pair
+        .server
+        .connections
+        .values()
+        .any(|conn| conn.is_closed())
+    {
+        assert!(pair.step());
+    }
+    pair.client.inbound.clear();
+
+    while pair.step() {
+        for conn in pair.server.connections.values_mut() {
+            let stats = conn.stats();
+            assert!(stats.udp_tx.bytes <= 3 * stats.udp_rx.bytes);
+        }
+    }
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
+    );
+}
+
+#[test]
+fn alpn_mismatch_with_two_packet_hello_sends_no_close_to_new_address() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+
+    while !pair
+        .server
+        .connections
+        .values()
+        .any(|conn| conn.is_closed())
+    {
+        assert!(pair.step());
+    }
+    pair.client.inbound.clear();
+    let server_ch = *pair.server.connections.keys().next().unwrap();
+    let sent_before = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
+    pair.routes.as_basic_mut().passive_migration(Client);
+
+    while !pair.server_conn_mut(server_ch).is_drained() {
+        assert!(pair.step());
+        let sent = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
+        assert_eq!(sent, sent_before);
+    }
+    assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
+}
+
+#[test]
 fn stream_id_limit() {
     let _guard = subscribe();
     let server = ServerConfig {
