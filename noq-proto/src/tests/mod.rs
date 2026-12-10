@@ -1258,6 +1258,50 @@ fn alpn_mismatch() {
     );
 }
 
+/// A ClientHello spanning two Initials is refused after the connection exists, so the
+/// server keeps a connection closed in the Initial space. It must not accept a migration.
+#[test]
+fn closed_in_initial_space_does_not_migrate() {
+    let _guard = subscribe();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_cfg(ServerConfig::with_crypto(Arc::new(
+            server_crypto_with_alpn(vec!["foo".into()]),
+        )))
+        .build_pair();
+    // Long ALPN names put the ClientHello in two Initials
+    let alpn = (0..8).map(|i| vec![b'a' + i; 200]).collect();
+    let client_cfg = ClientConfig {
+        crypto: Arc::new(client_crypto_with_alpn(alpn)),
+        ..client_cfg
+    };
+    let client_ch = pair.begin_connect(client_cfg);
+
+    // The server's refusal never reaches the client
+    let mut server_ch = None;
+    for _ in 0..10 {
+        pair.blackhole_step(false, true);
+        server_ch = server_ch.or_else(|| pair.server.accepted.take().map(Result::unwrap));
+        if server_ch.is_some_and(|ch| pair.server_conn_mut(ch).is_closed()) {
+            break;
+        }
+    }
+    let server_ch = server_ch.expect("server created the connection");
+    assert!(pair.server_conn_mut(server_ch).is_closed());
+
+    // The client's PTO probe comes from a new address
+    pair.routes.as_basic_mut().passive_migration(Client);
+    let recvd = pair.server_conn_mut(server_ch).total_recvd();
+    let sent = pair.client_conn_mut(client_ch).stats().udp_tx.datagrams;
+    for _ in 0..10 {
+        pair.blackhole_step(false, true);
+        if pair.client_conn_mut(client_ch).stats().udp_tx.datagrams > sent {
+            break;
+        }
+    }
+    assert!(pair.client_conn_mut(client_ch).stats().udp_tx.datagrams > sent);
+    assert_eq!(pair.server_conn_mut(server_ch).total_recvd(), recvd);
+}
+
 #[test]
 fn alpn_mismatch_with_two_packet_hello() {
     let _guard = subscribe();

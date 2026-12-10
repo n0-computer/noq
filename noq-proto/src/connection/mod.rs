@@ -7287,9 +7287,12 @@ impl Connection {
     /// your TLS Finished message.
     ///
     /// Implementation-wise this is the point at which the handshake crypto keys are
-    /// discarded. So we can use this to know if the handshake is confirmed.
+    /// discarded. The Initial keys must be gone too: a connection that closed in the Initial
+    /// space never had Handshake keys to discard, and was never confirmed.
     fn is_handshake_confirmed(&self) -> bool {
-        !self.is_handshaking() && !self.crypto_state.has_keys(EncryptionLevel::Handshake)
+        !self.is_handshaking()
+            && !self.crypto_state.has_keys(EncryptionLevel::Initial)
+            && !self.crypto_state.has_keys(EncryptionLevel::Handshake)
     }
 }
 
