@@ -2918,7 +2918,7 @@ fn datagram_recv_buffer_overflow() {
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     assert_eq!(
         pair.client_conn_mut(client_ch).datagrams().max_size(),
-        Some(WINDOW - Datagram::SIZE_BOUND)
+        Some(WINDOW - size_of::<Datagram>() + 1 - Datagram::SIZE_BOUND)
     );
 
     const DATA1: &[u8] = &[0xAB; (PAYLOAD_WINDOW / 3) + 1];
@@ -5972,4 +5972,79 @@ fn advertised_datagram_space_preserves_queued_packets() {
     let mut out = vec![Bytes::new(); 3];
     assert_eq!(pair.server_datagrams(server_ch).recv_many(&mut out), 3);
     assert_eq!(out, vec![first, second, last]);
+}
+
+#[test]
+fn datagram_send_admits_exactly_send_buffer_space() {
+    let _guard = subscribe();
+    const SEND_BUFFER_SIZE: usize = 256;
+    let client_cfg = ClientConfig {
+        transport: Arc::new(TransportConfig {
+            datagram_send_buffer_size: SEND_BUFFER_SIZE,
+            ..TransportConfig::default()
+        }),
+        ..client_config()
+    };
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client_cfg);
+
+    let space = pair.client_datagrams(client_ch).send_buffer_space();
+    assert_eq!(space, SEND_BUFFER_SIZE - size_of::<Datagram>());
+    for drop in [false, true] {
+        assert_matches!(
+            pair.client_datagrams(client_ch)
+                .send(vec![0; space + 1].into(), drop),
+            Err(SendDatagramError::TooLarge)
+        );
+        assert_matches!(
+            pair.client_datagrams(client_ch)
+                .send_many(&[vec![0; space + 1].into()], drop),
+            Err(SendDatagramError::TooLarge)
+        );
+    }
+
+    let first = Bytes::from(vec![0xA0; 64]);
+    pair.client_datagrams(client_ch).send(first, false).unwrap();
+    let space = pair.client_datagrams(client_ch).send_buffer_space();
+    assert_matches!(
+        pair.client_datagrams(client_ch)
+            .send(vec![0; space + 1].into(), false),
+        Err(SendDatagramError::Blocked(_))
+    );
+    assert_eq!(
+        pair.client_datagrams(client_ch)
+            .send_many(&[vec![0; space + 1].into()], false)
+            .unwrap(),
+        0
+    );
+    pair.client_datagrams(client_ch)
+        .send(vec![0; space].into(), false)
+        .unwrap();
+    assert_eq!(pair.client_datagrams(client_ch).send_buffer_space(), 0);
+}
+
+#[test]
+fn max_size_datagram_fits_small_receive_buffer() {
+    let _guard = subscribe();
+    let server = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            datagram_receive_buffer_size: Some(200),
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server);
+    let (client_ch, server_ch) = pair.connect();
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let max = pair.client_datagrams(client_ch).max_size().unwrap();
+    let data = Bytes::from(vec![0xAB; max]);
+    pair.client_datagrams(client_ch)
+        .send(data.clone(), false)
+        .unwrap();
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+    assert_eq!(pair.server_datagrams(server_ch).recv(), Some(data));
 }

@@ -34,7 +34,7 @@ impl Datagrams<'_> {
             .max_size()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         let send_buffer_size = self.conn.config.datagram_send_buffer_size;
-        if data.len() > Ord::min(max, send_buffer_size) {
+        if data.len() > max || !DatagramBuffer::fits_empty(data.len(), send_buffer_size) {
             return Err(SendDatagramError::TooLarge);
         }
         if drop {
@@ -83,10 +83,9 @@ impl Datagrams<'_> {
             .max_size()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
         let send_buffer_size = self.conn.config.datagram_send_buffer_size;
-        if datagrams
-            .iter()
-            .any(|data| data.len() > Ord::min(max, send_buffer_size))
-        {
+        if datagrams.iter().any(|data| {
+            data.len() > max || !DatagramBuffer::fits_empty(data.len(), send_buffer_size)
+        }) {
             return Err(SendDatagramError::TooLarge);
         }
 
@@ -164,11 +163,20 @@ impl Datagrams<'_> {
     /// guaranteed not to cause older datagrams to be dropped.
     pub fn send_buffer_space(&self) -> usize {
         self.conn
-            .config
-            .datagram_send_buffer_size
-            .saturating_sub(self.conn.datagrams.outgoing.memory_used())
-            .saturating_sub(size_of::<Datagram>())
+            .datagrams
+            .outgoing
+            .space(self.conn.config.datagram_send_buffer_size)
     }
+}
+
+/// Largest DATAGRAM frame to advertise for a receive buffer of `receive_buffer_size` bytes.
+///
+/// The shortest frame header is the single type byte, so the payload of any frame within this
+/// limit fits in an empty receive buffer.
+pub(crate) fn max_datagram_frame_size(receive_buffer_size: usize) -> usize {
+    receive_buffer_size
+        .checked_sub(DatagramBuffer::OVERHEAD)
+        .map_or(0, |max_payload| max_payload + 1)
 }
 
 #[derive(Default)]
@@ -193,14 +201,13 @@ impl DatagramState {
             Some(x) => *x,
         };
 
-        let size_with_overhead = datagram.data.len() + size_of::<Datagram>();
-
-        if size_with_overhead > window {
+        let len = datagram.data.len();
+        if !DatagramBuffer::fits_empty(len, window) {
             return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
         }
 
         let was_empty = self.incoming.is_empty();
-        while self.incoming.memory_used() + size_with_overhead > window {
+        while !self.incoming.fits(len, window) {
             debug!("dropping stale datagram");
             self.recv();
         }
@@ -219,11 +226,7 @@ impl DatagramState {
     }
 
     fn has_send_buffer_space(&self, datagram_len: usize, send_buffer_size: usize) -> bool {
-        let Some(total) = self.outgoing.memory_used().checked_add(datagram_len) else {
-            return false;
-        };
-
-        total <= send_buffer_size
+        self.outgoing.fits(datagram_len, send_buffer_size)
     }
 
     /// Discard outgoing datagrams with a payload larger than `max_payload` bytes
@@ -315,9 +318,35 @@ impl DatagramBuffer {
         self.queue.push_front(datagram);
     }
 
+    /// Bookkeeping overhead of each queued datagram, counted against the buffer size along with
+    /// its payload.
+    const OVERHEAD: usize = size_of::<Datagram>();
+
+    /// Whether a `len`-byte payload fits in an empty buffer of `capacity` bytes.
+    fn fits_empty(len: usize, capacity: usize) -> bool {
+        len.checked_add(Self::OVERHEAD)
+            .is_some_and(|total| total <= capacity)
+    }
+
+    /// Whether a `len`-byte payload can be queued without exceeding `capacity` bytes.
+    fn fits(&self, len: usize, capacity: usize) -> bool {
+        self.memory_used()
+            .checked_add(len)
+            .is_some_and(|used| Self::fits_empty(used, capacity))
+    }
+
+    /// Largest payload that can be queued without exceeding `capacity` bytes.
+    ///
+    /// When non-zero, `fits(len, capacity)` holds exactly for `len <= space(capacity)`.
+    fn space(&self, capacity: usize) -> usize {
+        capacity
+            .saturating_sub(self.memory_used())
+            .saturating_sub(Self::OVERHEAD)
+    }
+
     fn memory_used(&self) -> usize {
         self.payload_bytes
-            .saturating_add(self.queue.len() * size_of::<Datagram>())
+            .saturating_add(self.queue.len().saturating_mul(Self::OVERHEAD))
     }
 
     pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
@@ -355,7 +384,8 @@ mod tests {
             data: Bytes::from_static(&[0; 2]),
         });
 
-        state.make_space_for(4, 10 + 2 * size_of::<Datagram>());
+        // One byte short of fitting both queued datagrams plus the new one with its overhead.
+        state.make_space_for(4, 7 + 2 + 4 + 3 * DatagramBuffer::OVERHEAD - 1);
 
         assert_eq!(state.outgoing.queue.len(), 1);
         assert_eq!(state.outgoing.queue[0].data.len(), 2);
@@ -389,6 +419,26 @@ mod tests {
                 // Datagrams are getting dropped
                 break;
             }
+        }
+    }
+
+    #[test]
+    fn advertised_frame_size_fits_receive_buffer() {
+        for window in [
+            0,
+            1,
+            DatagramBuffer::OVERHEAD - 1,
+            DatagramBuffer::OVERHEAD,
+            200,
+        ] {
+            let frame_size = max_datagram_frame_size(window);
+            // The shortest frame header is one byte, leaving the rest for payload.
+            let Some(max_payload) = frame_size.checked_sub(1) else {
+                assert!(!DatagramBuffer::fits_empty(0, window));
+                continue;
+            };
+            assert!(DatagramBuffer::fits_empty(max_payload, window));
+            assert!(!DatagramBuffer::fits_empty(max_payload + 1, window));
         }
     }
 
