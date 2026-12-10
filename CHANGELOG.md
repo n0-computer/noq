@@ -2,7 +2,61 @@
 
 All notable changes to noq will be documented in this file.
 
-## [1.5.0](https://github.com/n0-computer/noq/compare/noq-v1.4.0..1.5.0) - 2026-11-19
+## [1.7.0](https://github.com/n0-computer/noq/compare/noq-v1.6.0..1.7.0) - 2026-12-09
+
+### ⛰️  Features
+
+- *(proto)* Add a pure Rust X25519MLKEM768 key exchange group for ring ([#937](https://github.com/n0-computer/noq/issues/937)) - ([0c53d8f](https://github.com/n0-computer/noq/commit/0c53d8f4843f556d9668fbe44eb2276e23eb11c1))
+
+### 🐛 Bug Fixes
+
+- *(noq)* Make `Connection::authenticated()` succeed for a handshake that completed before the connection closed ([#923](https://github.com/n0-computer/noq/issues/923)) - ([61983fa](https://github.com/n0-computer/noq/commit/61983fab65cf737b084ce9df49bcb94169f5b937))
+- *(noq-proto)* Emit a path ID for lost packets in qlog ([#898](https://github.com/n0-computer/noq/issues/898)) - ([a1fa472](https://github.com/n0-computer/noq/commit/a1fa472c4b8560c127536970f8e56916f403d29c))
+- *(proto)* Let the initial window leave in one burst before the first RTT sample ([#922](https://github.com/n0-computer/noq/issues/922)) - ([4257960](https://github.com/n0-computer/noq/commit/42579602548be0d9578f81f5d0c0d010a8d71f28))
+- *(proto)* Zeroize the ML-KEM shared key in X25519MLKEM768 ([#941](https://github.com/n0-computer/noq/issues/941)) - ([a14224c](https://github.com/n0-computer/noq/commit/a14224c0c4379fa59f7ce39e142d21fb19650f07))
+- *(proto)* Send CONNECTION_CLOSE for a handshake rejected after thefirst Initial ([#943](https://github.com/n0-computer/noq/issues/943)) - ([e317614](https://github.com/n0-computer/noq/commit/e317614544b7a7fa6fa7a44b4f484dd59ff5c03b))
+
+### 🧪 Testing
+
+- *(proto)* Disable MTUD by default in tests ([#925](https://github.com/n0-computer/noq/issues/925)) - ([836d986](https://github.com/n0-computer/noq/commit/836d986ce423dfa93f3cf24fbbf87a1e64343e63))
+
+### ⚙️ Miscellaneous Tasks
+
+- Use the common cargo-deny workflow ([#930](https://github.com/n0-computer/noq/issues/930)) - ([e008658](https://github.com/n0-computer/noq/commit/e0086580dd979fc6344e808778cf367db4c71ab4))
+- Update lockfile to latest serde_json ([#938](https://github.com/n0-computer/noq/issues/938)) - ([026f177](https://github.com/n0-computer/noq/commit/026f17789c35b9f1dff2611c24910745abcb07d8))
+- Update aes-gcm to 0.11 ([#942](https://github.com/n0-computer/noq/issues/942)) - ([a71c8ca](https://github.com/n0-computer/noq/commit/a71c8ca629f818a9b21775de3cb4344616915fb4))
+
+## [noq-v1.6.0](https://github.com/n0-computer/noq/compare/noq-v1.5.0..noq-v1.6.0) - 2026-12-02
+
+### ⛰️  Features
+
+- Add per-stream incremental scheduling ([#859](https://github.com/n0-computer/noq/issues/859)) - ([b0877e0](https://github.com/n0-computer/noq/commit/b0877e0f88a92fa8cb1041151247cd0a7297fac1))
+
+### 🐛 Bug Fixes
+
+- *(noq)* Port quinn's read_to_end limit fix ([#62](https://github.com/n0-computer/noq/issues/62)) - ([938eb7e](https://github.com/n0-computer/noq/commit/938eb7eec5a8b45dd2a8e1883e7f681b7b359824))
+- *(proto)* Refuse to retire connection IDs that were not sent ([#7](https://github.com/n0-computer/noq/issues/7)) - ([5e095e9](https://github.com/n0-computer/noq/commit/5e095e9e9311f5ca448df9c9697434e35784bfcb))
+- *(proto)* Avoid processing further packets once a connection is draining ([#30](https://github.com/n0-computer/noq/issues/30)) - ([2a568d2](https://github.com/n0-computer/noq/commit/2a568d2878d725b4b2a18b23a447565d97c777ac))
+- *(proto)* Cap the 3*PTO in the idle and close timers at 60 s ([#38](https://github.com/n0-computer/noq/issues/38)) - ([8ad1452](https://github.com/n0-computer/noq/commit/8ad14520143478cf61758087009a6d68d1d460a5))
+- *(proto)* Drop a stream's send buffer when it is reset ([#53](https://github.com/n0-computer/noq/issues/53)) - ([e08ea53](https://github.com/n0-computer/noq/commit/e08ea53c146c86839a8385d96fab492a60eadf40))
+- *(udp)* Honor IPv4 source addresses on Apple platforms ([#912](https://github.com/n0-computer/noq/issues/912)) - ([45dedb4](https://github.com/n0-computer/noq/commit/45dedb4784e422601c4e223ae6006c491cf25d96))
+
+### 🚜 Refactor
+
+- *(proto)* Avoid PathId allocation when building PATH_ACKS ([#901](https://github.com/n0-computer/noq/issues/901)) - ([9c5052e](https://github.com/n0-computer/noq/commit/9c5052e86e3ff4020e343632b7e388fb6f0dbef8))
+- *(proto)* Call the std-only float math through crate-root helpers ([#848](https://github.com/n0-computer/noq/issues/848)) - ([b36dc4d](https://github.com/n0-computer/noq/commit/b36dc4de8e6859a71ff7df23452411bd3e1c7b64))
+- *(proto)* Store sent packets in runs of packet numbers ([#72](https://github.com/n0-computer/noq/issues/72)) - ([4797f92](https://github.com/n0-computer/noq/commit/4797f923b4311254196118a1d73605fa8cd2685a))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update lockfile to `pin-project-lite`@v0.2.19 - ([1cb2315](https://github.com/n0-computer/noq/commit/1cb231599db6168e1b5d7f1fa9788b68b3420115))
+- Release - ([e7ccaf7](https://github.com/n0-computer/noq/commit/e7ccaf74afc63b29003f48c817cb6ac4260684a9))
+
+### Deps
+
+- Bump url for RUSTSEC-2026-0592 ([#909](https://github.com/n0-computer/noq/issues/909)) - ([53c51e2](https://github.com/n0-computer/noq/commit/53c51e2249a8cabf998ac386f8a425c22b716427))
+
+## [noq-v1.5.0](https://github.com/n0-computer/noq/compare/noq-v1.4.0..noq-v1.5.0) - 2026-11-19
 
 ### ⛰️  Features
 
@@ -33,6 +87,7 @@ All notable changes to noq will be documented in this file.
 - Upgrade async-executor and allow warnings in patchbay build ([#888](https://github.com/n0-computer/noq/issues/888)) - ([99ad1cc](https://github.com/n0-computer/noq/commit/99ad1cc0c7a967f156b72ca7fa789919a68e2b1e))
 - Humantime is unmaintained ([#900](https://github.com/n0-computer/noq/issues/900)) - ([d2367f4](https://github.com/n0-computer/noq/commit/d2367f41c7342fcd3e8d620749a66dc370d731eb))
 - Update issue template checkboxes ([#897](https://github.com/n0-computer/noq/issues/897)) - ([bb1c63e](https://github.com/n0-computer/noq/commit/bb1c63ee620b622281bfad8330b9a5a14e73372a))
+- Release - ([c7b87d5](https://github.com/n0-computer/noq/commit/c7b87d5843c2335c8a15b21324fb4fce99572ed8))
 
 ### Deps
 

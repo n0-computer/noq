@@ -2050,6 +2050,39 @@ mod tests {
     }
 
     #[test]
+    fn reset_streams_hold_at_most_one_send_window() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 2u32.into(),
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let window: alloc::sync::Arc<[u8]> = vec![0xFF; server.send_window as usize].into();
+
+        for _ in 0..2 {
+            let id = Streams {
+                state: &mut server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap();
+            let mut stream = SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            };
+            let _ = stream.write_chunks(&mut &mut [Bytes::from_owner(window.clone())][..]);
+            stream.reset(0u32.into()).unwrap();
+        }
+
+        let windows_held = alloc::sync::Arc::strong_count(&window) - 1;
+        assert!(windows_held <= 1, "{windows_held} send windows held");
+    }
+
+    #[test]
     fn stream_limit_fixed() {
         let mut client = make(Side::Client);
         // Open streams 0-127
