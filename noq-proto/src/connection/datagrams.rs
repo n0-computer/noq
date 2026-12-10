@@ -391,6 +391,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn pmtu_cleanup_preserves_datagrams_at_the_limit() {
         let mut state = DatagramState::default();
