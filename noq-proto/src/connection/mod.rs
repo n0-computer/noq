@@ -426,7 +426,7 @@ impl Connection {
                 config.stream_receive_window,
                 config.send_fairness,
             ),
-            datagrams: DatagramState::default(),
+            datagrams: DatagramState::new(&config),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
             rng,
@@ -5297,10 +5297,7 @@ impl Connection {
                     token_store.insert(server_name, token);
                 }
                 Frame::Datagram(datagram) => {
-                    if self
-                        .datagrams
-                        .received(datagram, &self.config.datagram_receive_buffer_size)?
-                    {
+                    if self.datagrams.received(datagram)? {
                         self.events.push_back(Event::DatagramReceived);
                     }
                 }

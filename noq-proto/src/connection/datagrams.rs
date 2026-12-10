@@ -2,11 +2,11 @@ use alloc::collections::VecDeque;
 
 use bytes::Bytes;
 use thiserror::Error;
-use tracing::{debug, trace};
+use tracing::trace;
 
 use super::Connection;
 use crate::{
-    FrameStats, TransportError,
+    FrameStats, TransportConfig, TransportError,
     connection::PacketBuilder,
     frame::{Datagram, FrameStruct},
 };
@@ -33,23 +33,17 @@ impl Datagrams<'_> {
         let max = self
             .max_size()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
-        let send_buffer_size = self.conn.config.datagram_send_buffer_size;
-        if data.len() > max || !DatagramBuffer::fits_empty(data.len(), send_buffer_size) {
+        let datagrams = &mut self.conn.datagrams;
+        if data.len() > max || !datagrams.outgoing.fits_when_empty(data.len()) {
             return Err(SendDatagramError::TooLarge);
         }
         if drop {
-            self.conn
-                .datagrams
-                .make_space_for(data.len(), send_buffer_size);
-        } else if !self
-            .conn
-            .datagrams
-            .has_send_buffer_space(data.len(), send_buffer_size)
-        {
-            self.conn.datagrams.send_blocked = true;
+            datagrams.outgoing.make_space_for(data.len());
+        } else if !datagrams.outgoing.has_space_for(data.len()) {
+            datagrams.send_blocked = true;
             return Err(SendDatagramError::Blocked(data));
         }
-        self.conn.datagrams.outgoing.push_back(Datagram { data });
+        datagrams.outgoing.push_back(Datagram { data });
         Ok(())
     }
 
@@ -82,31 +76,23 @@ impl Datagrams<'_> {
         let max = self
             .max_size()
             .ok_or(SendDatagramError::UnsupportedByPeer)?;
-        let send_buffer_size = self.conn.config.datagram_send_buffer_size;
-        if datagrams.iter().any(|data| {
-            data.len() > max || !DatagramBuffer::fits_empty(data.len(), send_buffer_size)
-        }) {
+        let state = &mut self.conn.datagrams;
+        if datagrams
+            .iter()
+            .any(|data| data.len() > max || !state.outgoing.fits_when_empty(data.len()))
+        {
             return Err(SendDatagramError::TooLarge);
         }
 
         let mut queued = 0usize;
         for data in datagrams {
             if drop {
-                self.conn
-                    .datagrams
-                    .make_space_for(data.len(), send_buffer_size);
-            } else if !self
-                .conn
-                .datagrams
-                .has_send_buffer_space(data.len(), send_buffer_size)
-            {
-                self.conn.datagrams.send_blocked = true;
+                state.outgoing.make_space_for(data.len());
+            } else if !state.outgoing.has_space_for(data.len()) {
+                state.send_blocked = true;
                 break;
             }
-            self.conn
-                .datagrams
-                .outgoing
-                .push_back(Datagram { data: data.clone() });
+            state.outgoing.push_back(Datagram { data: data.clone() });
             queued += 1;
         }
 
@@ -162,10 +148,7 @@ impl Datagrams<'_> {
     /// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
     /// guaranteed not to cause older datagrams to be dropped.
     pub fn send_buffer_space(&self) -> usize {
-        self.conn
-            .datagrams
-            .outgoing
-            .space(self.conn.config.datagram_send_buffer_size)
+        self.conn.datagrams.outgoing.space()
     }
 }
 
@@ -179,54 +162,38 @@ pub(crate) fn max_datagram_frame_size(receive_buffer_size: usize) -> usize {
         .map_or(0, |max_payload| max_payload + 1)
 }
 
-#[derive(Default)]
 pub(super) struct DatagramState {
-    pub(super) incoming: DatagramBuffer,
+    /// `None` when receiving datagrams is disabled locally
+    incoming: Option<DatagramBuffer>,
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,
 }
 
 impl DatagramState {
-    pub(super) fn received(
-        &mut self,
-        datagram: Datagram,
-        window: &Option<usize>,
-    ) -> Result<bool, TransportError> {
-        let window = match window {
-            None => {
-                return Err(TransportError::PROTOCOL_VIOLATION(
-                    "unexpected DATAGRAM frame",
-                ));
-            }
-            Some(x) => *x,
+    pub(super) fn new(config: &TransportConfig) -> Self {
+        Self {
+            incoming: config.datagram_receive_buffer_size.map(DatagramBuffer::new),
+            outgoing: DatagramBuffer::new(config.datagram_send_buffer_size),
+            send_blocked: false,
+        }
+    }
+
+    pub(super) fn received(&mut self, datagram: Datagram) -> Result<bool, TransportError> {
+        let Some(incoming) = &mut self.incoming else {
+            return Err(TransportError::PROTOCOL_VIOLATION(
+                "unexpected DATAGRAM frame",
+            ));
         };
 
         let len = datagram.data.len();
-        if !DatagramBuffer::fits_empty(len, window) {
+        if !incoming.fits_when_empty(len) {
             return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
         }
 
-        let was_empty = self.incoming.is_empty();
-        while !self.incoming.fits(len, window) {
-            debug!("dropping stale datagram");
-            self.recv();
-        }
-
-        self.incoming.push_back(datagram);
+        let was_empty = incoming.is_empty();
+        incoming.make_space_for(len);
+        incoming.push_back(datagram);
         Ok(was_empty)
-    }
-
-    fn make_space_for(&mut self, datagram_len: usize, send_buffer_size: usize) {
-        while !self.has_send_buffer_space(datagram_len, send_buffer_size) {
-            let Some(prev) = self.outgoing.pop_front() else {
-                break;
-            };
-            trace!(len = prev.data.len(), "dropping outgoing datagram");
-        }
-    }
-
-    fn has_send_buffer_space(&self, datagram_len: usize, send_buffer_size: usize) -> bool {
-        self.outgoing.fits(datagram_len, send_buffer_size)
     }
 
     /// Discard outgoing datagrams with a payload larger than `max_payload` bytes
@@ -278,8 +245,7 @@ impl DatagramState {
     }
 
     pub(super) fn recv(&mut self) -> Option<Bytes> {
-        let x = self.incoming.pop_front()?.data;
-        Some(x)
+        Some(self.incoming.as_mut()?.pop_front()?.data)
     }
 
     /// Drain up to `out.len()` buffered datagrams into `out`, in arrival order.
@@ -287,21 +253,33 @@ impl DatagramState {
     /// Returns the number of datagrams written into `out` (which may be less than
     /// `out.len()` if fewer are buffered). Remaining datagrams stay queued.
     pub(super) fn recv_many(&mut self, out: &mut [Bytes]) -> usize {
-        let n = out.len().min(self.incoming.len());
-        for (i, d) in self.incoming.drain_front(n).enumerate() {
+        let Some(incoming) = &mut self.incoming else {
+            return 0;
+        };
+        let n = out.len().min(incoming.len());
+        for (i, d) in incoming.drain_front(n).enumerate() {
             out[i] = d.data;
         }
         n
     }
 }
 
-#[derive(Default)]
 pub(super) struct DatagramBuffer {
     queue: VecDeque<Datagram>,
     payload_bytes: usize,
+    /// Limit on [`Self::memory_used`]
+    capacity: usize,
 }
 
 impl DatagramBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            payload_bytes: 0,
+            capacity,
+        }
+    }
+
     fn push_back(&mut self, datagram: Datagram) {
         self.payload_bytes += datagram.data.len();
         self.queue.push_back(datagram);
@@ -322,26 +300,39 @@ impl DatagramBuffer {
     /// its payload.
     const OVERHEAD: usize = size_of::<Datagram>();
 
-    /// Whether a `len`-byte payload fits in an empty buffer of `capacity` bytes.
-    fn fits_empty(len: usize, capacity: usize) -> bool {
+    /// Whether a `len`-byte payload fits once the buffer is empty
+    fn fits_when_empty(&self, len: usize) -> bool {
         len.checked_add(Self::OVERHEAD)
-            .is_some_and(|total| total <= capacity)
+            .is_some_and(|total| total <= self.capacity)
     }
 
-    /// Whether a `len`-byte payload can be queued without exceeding `capacity` bytes.
-    fn fits(&self, len: usize, capacity: usize) -> bool {
+    /// Whether a `len`-byte payload can be queued without exceeding the capacity
+    fn has_space_for(&self, len: usize) -> bool {
         self.memory_used()
             .checked_add(len)
-            .is_some_and(|used| Self::fits_empty(used, capacity))
+            .is_some_and(|used| self.fits_when_empty(used))
     }
 
-    /// Largest payload that can be queued without exceeding `capacity` bytes.
+    /// Largest payload that can be queued without exceeding the capacity
     ///
-    /// When non-zero, `fits(len, capacity)` holds exactly for `len <= space(capacity)`.
-    fn space(&self, capacity: usize) -> usize {
-        capacity
+    /// When non-zero, `has_space_for(len)` holds exactly for `len <= space()`.
+    fn space(&self) -> usize {
+        self.capacity
             .saturating_sub(self.memory_used())
             .saturating_sub(Self::OVERHEAD)
+    }
+
+    /// Drop the oldest datagrams until a `len`-byte payload can be queued, or the buffer is empty
+    fn make_space_for(&mut self, len: usize) {
+        while !self.has_space_for(len) {
+            let Some(prev) = self.pop_front() else {
+                break;
+            };
+            trace!(
+                len = prev.data.len(),
+                "dropping oldest datagram to make space"
+            );
+        }
     }
 
     fn memory_used(&self) -> usize {
@@ -376,46 +367,50 @@ mod tests {
 
     #[test]
     fn make_space_for_accounts_for_new_datagram() {
-        let mut state = DatagramState::default();
-        state.outgoing.push_back(Datagram {
+        // One byte short of fitting both queued datagrams plus the new one with its overhead.
+        let mut buffer = DatagramBuffer::new(7 + 2 + 4 + 3 * DatagramBuffer::OVERHEAD - 1);
+        buffer.push_back(Datagram {
             data: Bytes::from_static(&[0; 7]),
         });
-        state.outgoing.push_back(Datagram {
+        buffer.push_back(Datagram {
             data: Bytes::from_static(&[0; 2]),
         });
 
-        // One byte short of fitting both queued datagrams plus the new one with its overhead.
-        state.make_space_for(4, 7 + 2 + 4 + 3 * DatagramBuffer::OVERHEAD - 1);
+        buffer.make_space_for(4);
 
-        assert_eq!(state.outgoing.queue.len(), 1);
-        assert_eq!(state.outgoing.queue[0].data.len(), 2);
-        assert_eq!(state.outgoing.payload_bytes, 2);
+        assert_eq!(buffer.queue.len(), 1);
+        assert_eq!(buffer.queue[0].data.len(), 2);
+        assert_eq!(buffer.payload_bytes, 2);
     }
 
     #[test]
     fn make_space_for_handles_overflowing_capacity_check() {
-        let mut state = DatagramState::default();
-        state.outgoing.queue.push_back(Datagram {
+        let mut buffer = DatagramBuffer::new(usize::MAX);
+        buffer.queue.push_back(Datagram {
             data: Bytes::from_static(&[0]),
         });
-        state.outgoing.payload_bytes = usize::MAX - 1;
+        buffer.payload_bytes = usize::MAX - 1;
 
-        state.make_space_for(2, usize::MAX);
+        buffer.make_space_for(2);
 
-        assert!(state.outgoing.is_empty());
-        assert_eq!(state.outgoing.payload_bytes, usize::MAX - 2);
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.payload_bytes, usize::MAX - 2);
     }
 
     #[test]
     fn empty_frame_flood_limit() {
-        let mut state = DatagramState::default();
-        let datagram = Datagram { data: Bytes::new() };
         let window = 100;
+        let mut state = DatagramState::new(&TransportConfig {
+            datagram_receive_buffer_size: Some(window),
+            ..TransportConfig::default()
+        });
+        let datagram = Datagram { data: Bytes::new() };
         loop {
-            let initial_count = state.incoming.queue.len();
-            state.received(datagram.clone(), &Some(window)).unwrap();
-            assert!(state.incoming.queue.len() * size_of::<Datagram>() <= window);
-            if state.incoming.queue.len() == initial_count {
+            let initial_count = state.incoming.as_ref().unwrap().len();
+            state.received(datagram.clone()).unwrap();
+            let count = state.incoming.as_ref().unwrap().len();
+            assert!(count * DatagramBuffer::OVERHEAD <= window);
+            if count == initial_count {
                 // Datagrams are getting dropped
                 break;
             }
@@ -431,20 +426,20 @@ mod tests {
             DatagramBuffer::OVERHEAD,
             200,
         ] {
-            let frame_size = max_datagram_frame_size(window);
+            let buffer = DatagramBuffer::new(window);
             // The shortest frame header is one byte, leaving the rest for payload.
-            let Some(max_payload) = frame_size.checked_sub(1) else {
-                assert!(!DatagramBuffer::fits_empty(0, window));
+            let Some(max_payload) = max_datagram_frame_size(window).checked_sub(1) else {
+                assert!(!buffer.fits_when_empty(0));
                 continue;
             };
-            assert!(DatagramBuffer::fits_empty(max_payload, window));
-            assert!(!DatagramBuffer::fits_empty(max_payload + 1, window));
+            assert!(buffer.fits_when_empty(max_payload));
+            assert!(!buffer.fits_when_empty(max_payload + 1));
         }
     }
 
     #[test]
     fn pmtu_cleanup_preserves_datagrams_at_the_limit() {
-        let mut state = DatagramState::default();
+        let mut state = DatagramState::new(&TransportConfig::default());
         let valid = Bytes::from_static(b"max-size");
         state.outgoing.push_back(Datagram {
             data: valid.clone(),
