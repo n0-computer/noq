@@ -57,6 +57,18 @@ pub struct CommonOpt {
     /// Congestion algorithm to use
     #[clap(long = "congestion")]
     pub cong_alg: Option<CongestionAlgorithm>,
+    /// Packet reordering threshold for loss detection
+    ///
+    /// How many later packets must be acknowledged before a packet counts as lost. RFC 9002
+    /// recommends 3, which is the default.
+    #[clap(long)]
+    pub packet_threshold: Option<u32>,
+    /// Time threshold for loss detection, as a multiple of the RTT
+    ///
+    /// How long after a later packet was acknowledged a packet counts as lost. RFC 9002
+    /// recommends 9/8, which is the default.
+    #[clap(long)]
+    pub time_threshold: Option<f32>,
     /// Maximum number of bytes the peer may transmit without acknowledgement on any one stream
     /// before becoming blocked.
     ///
@@ -106,6 +118,12 @@ impl CommonOpt {
 
         if let Some(cong_alg) = self.cong_alg {
             transport.congestion_controller_factory(cong_alg.build());
+        }
+        if let Some(threshold) = self.packet_threshold {
+            transport.packet_threshold(threshold);
+        }
+        if let Some(threshold) = self.time_threshold {
+            transport.time_threshold(threshold);
         }
 
         if let Some(stream_receive_window) = self.stream_receive_window {
