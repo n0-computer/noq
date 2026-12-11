@@ -67,6 +67,7 @@ use cid_state::CidState;
 
 mod datagrams;
 use datagrams::DatagramState;
+pub(crate) use datagrams::max_datagram_frame_size;
 pub use datagrams::{Datagrams, SendDatagramError};
 
 mod mtud;
@@ -425,7 +426,7 @@ impl Connection {
                 config.stream_receive_window,
                 config.send_fairness,
             ),
-            datagrams: DatagramState::default(),
+            datagrams: DatagramState::new(&config),
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
             rng,
@@ -3542,7 +3543,7 @@ impl Connection {
             if path.mtud.black_hole_detected(now) {
                 path.congestion.on_mtu_update(path.mtud.current_mtu());
                 if let Some(max_datagram_size) = self.datagrams().max_size()
-                    && self.datagrams.drop_oversized(max_datagram_size)
+                    && self.datagrams.outgoing.drop_oversized(max_datagram_size)
                     && self.datagrams.send_blocked
                 {
                     self.datagrams.send_blocked = false;
@@ -5296,10 +5297,7 @@ impl Connection {
                     token_store.insert(server_name, token);
                 }
                 Frame::Datagram(datagram) => {
-                    if self
-                        .datagrams
-                        .received(datagram, &self.config.datagram_receive_buffer_size)?
-                    {
+                    if self.datagrams.received(datagram)? {
                         self.events.push_back(Event::DatagramReceived);
                     }
                 }

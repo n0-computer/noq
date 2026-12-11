@@ -23,7 +23,7 @@ use crate::{
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
     config::{EndpointConfig, ServerConfig, TransportConfig},
-    connection::PathId,
+    connection::{PathId, max_datagram_frame_size},
     shared::ConnectionId,
 };
 
@@ -184,6 +184,7 @@ impl TransportParameters {
             .into(),
             max_datagram_frame_size: config
                 .datagram_receive_buffer_size
+                .and_then(max_datagram_frame_size)
                 .map(|x| (x.min(u16::MAX.into()) as u16).into()),
             grease_quic_bit: endpoint_config.grease_quic_bit,
             min_ack_delay: Some(
@@ -212,7 +213,8 @@ impl TransportParameters {
             || cached.initial_max_stream_data_uni > self.initial_max_stream_data_uni
             || cached.initial_max_streams_bidi > self.initial_max_streams_bidi
             || cached.initial_max_streams_uni > self.initial_max_streams_uni
-            || cached.max_datagram_frame_size > self.max_datagram_frame_size
+            || cached.max_datagram_frame_size.unwrap_or_default()
+                > self.max_datagram_frame_size.unwrap_or_default()
             || cached.grease_quic_bit && !self.grease_quic_bit
             || cached.address_discovery_role != self.address_discovery_role
             || cached.max_remote_nat_traversal_addresses != self.max_remote_nat_traversal_addresses
@@ -978,5 +980,17 @@ mod test {
         };
         high_limit.validate_resumption_from(&low_limit).unwrap();
         low_limit.validate_resumption_from(&high_limit).unwrap_err();
+
+        let datagrams_zero = TransportParameters {
+            max_datagram_frame_size: Some(VarInt::from_u32(0)),
+            ..TransportParameters::default()
+        };
+        let datagrams_absent = TransportParameters::default();
+        datagrams_absent
+            .validate_resumption_from(&datagrams_zero)
+            .unwrap();
+        datagrams_zero
+            .validate_resumption_from(&datagrams_absent)
+            .unwrap();
     }
 }
