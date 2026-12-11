@@ -6022,3 +6022,30 @@ fn max_size_datagram_fits_small_receive_buffer() {
     assert_matches!(pair.poll(Server), Some(Event::DatagramReceived));
     assert_eq!(pair.datagrams(Server).recv(), Some(data));
 }
+
+#[test]
+fn tiny_receive_buffer_disables_sending() {
+    let _guard = subscribe();
+    for size in [0, size_of::<Datagram>() - 1, size_of::<Datagram>()] {
+        let mut builder = ConnPair::builder();
+        builder.server_transport_cfg.datagram_receive_buffer_size = Some(size);
+        let mut pair = builder.connect();
+        assert_eq!(pair.datagrams(Client).max_size(), None);
+        assert_matches!(
+            pair.datagrams(Client).send(Bytes::new(), false),
+            Err(SendDatagramError::UnsupportedByPeer)
+        );
+    }
+
+    // At the exact threshold where `max_datagram_frame_size == Datagram::SIZE_BOUND`,
+    // an empty datagram is accepted and delivered.
+    let mut builder = ConnPair::builder();
+    builder.server_transport_cfg.datagram_receive_buffer_size =
+        Some(size_of::<Datagram>() + Datagram::SIZE_BOUND - 1);
+    let mut pair = builder.connect();
+    assert_eq!(pair.datagrams(Client).max_size(), Some(0));
+    pair.datagrams(Client).send(Bytes::new(), false).unwrap();
+    pair.drive();
+    assert_matches!(pair.poll(Server), Some(Event::DatagramReceived));
+    assert_eq!(pair.datagrams(Server).recv(), Some(Bytes::new()));
+}
