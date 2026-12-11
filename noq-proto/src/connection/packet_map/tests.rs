@@ -126,7 +126,10 @@ fn matches_btree_map(#[strategy(vec(op(), 0..400))] ops: Vec<Op>) {
     assert_eq!(map.values().copied().collect::<Vec<_>>(), expected);
     let values: Vec<_> = map.values_mut().map(|value| *value).collect();
     assert_eq!(values, expected);
-    assert_eq!(map.into_values().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        map.into_iter().collect::<Vec<_>>(),
+        reference.into_iter().collect::<Vec<_>>()
+    );
 }
 
 /// One old packet stays while a tail of later packets slides forward behind it.

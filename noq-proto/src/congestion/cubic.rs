@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::{any::Any, cmp};
 
-use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
+use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory, PacketId};
 use crate::connection::RttEstimator;
 use crate::{Duration, Instant, math};
 
@@ -82,10 +82,13 @@ pub struct Cubic {
 
 impl Cubic {
     /// Construct a state using the given `config` and current time `now`
+    ///
+    /// The window starts at the configured initial window, or at the minimum window of two
+    /// datagrams of `current_mtu` if that is larger, so the first datagram always fits.
     pub fn new(config: Arc<CubicConfig>, _now: Instant, current_mtu: u16) -> Self {
         Self {
             state: State {
-                window: config.initial_window,
+                window: config.initial_window.max(2 * u64::from(current_mtu)),
                 ssthresh: u64::MAX,
                 ..Default::default()
             },
@@ -101,12 +104,12 @@ impl Cubic {
 }
 
 impl Controller for Cubic {
-    fn on_ack(
+    fn on_packet_space_acked(
         &mut self,
         now: Instant,
         sent: Instant,
         bytes: u64,
-        _pn: u64,
+        _packet: PacketId,
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
@@ -182,14 +185,14 @@ impl Controller for Cubic {
         }
     }
 
-    fn on_congestion_event(
+    fn on_congestion_event_space(
         &mut self,
         now: Instant,
         sent: Instant,
         is_persistent_congestion: bool,
         is_ecn: bool,
         _lost_bytes: u64,
-        _largest_lost_pn: u64,
+        _largest_lost: PacketId,
     ) {
         if self
             .state
@@ -248,6 +251,39 @@ impl Controller for Cubic {
         }
     }
 
+    // The pn-only callbacks are deprecated, but a controller wrapping this one may still forward
+    // them. They keep working, with packets numbered in the Data space as before.
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.on_packet_space_acked(now, sent, bytes, PacketId::data(pn), app_limited, rtt);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost_pn: u64,
+    ) {
+        self.on_congestion_event_space(
+            now,
+            sent,
+            is_persistent_congestion,
+            is_ecn,
+            lost_bytes,
+            PacketId::data(largest_lost_pn),
+        );
+    }
+
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.current_mtu = new_mtu as u64;
         self.state.window = self.state.window.max(self.minimum_window());
@@ -272,7 +308,7 @@ impl Controller for Cubic {
     }
 
     fn initial_window(&self) -> u64 {
-        self.config.initial_window
+        self.config.initial_window.max(self.minimum_window())
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -290,6 +326,9 @@ impl CubicConfig {
     /// Default limit on the amount of outstanding data in bytes.
     ///
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
+    ///
+    /// The controller starts at no less than two datagrams of the current MTU, so a large initial
+    /// MTU cannot leave the first datagram blocked.
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
         self.initial_window = value;
         self
@@ -312,6 +351,7 @@ impl ControllerFactory for CubicConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::congestion::Space;
 
     #[test]
     fn fast_convergence_reduces_w_max_without_double_reducing_window() {
@@ -324,7 +364,17 @@ mod tests {
         cubic.state.ssthresh = window;
         cubic.state.w_max = 12.0 * BASE_DATAGRAM_SIZE as f64;
 
-        cubic.on_congestion_event(now, now + Duration::from_millis(1), false, false, 0, 100);
+        cubic.on_congestion_event_space(
+            now,
+            now + Duration::from_millis(1),
+            false,
+            false,
+            0,
+            PacketId {
+                space: Space::Data,
+                number: 100,
+            },
+        );
 
         assert_eq!(cubic.state.w_max, window as f64 * (1.0 + BETA_CUBIC) / 2.0);
         assert_eq!(cubic.state.ssthresh, (window as f64 * BETA_CUBIC) as u64);
@@ -348,11 +398,14 @@ mod tests {
         cubic.state.cwnd_inc = 2 * BASE_DATAGRAM_SIZE + 1;
         let window = cubic.state.window;
 
-        cubic.on_ack(
+        cubic.on_packet_space_acked(
             now,
             now + Duration::from_millis(1),
             BASE_DATAGRAM_SIZE,
-            0,
+            PacketId {
+                space: Space::Data,
+                number: 0,
+            },
             false,
             &rtt,
         );
@@ -378,8 +431,36 @@ mod tests {
         // After ten days without a congestion event, w_cubic exceeds u64::MAX.
         // Before this fix, computing the window increment overflowed.
         let later = now + Duration::from_secs(10 * 24 * 60 * 60);
-        cubic.on_ack(later, later, BASE_DATAGRAM_SIZE, 0, false, &rtt);
+        cubic.on_packet_space_acked(
+            later,
+            later,
+            BASE_DATAGRAM_SIZE,
+            PacketId {
+                space: Space::Data,
+                number: 0,
+            },
+            false,
+            &rtt,
+        );
 
         assert_eq!(cubic.state.window, window + BASE_DATAGRAM_SIZE);
+    }
+
+    /// A controller that wraps Cubic and forwards the deprecated pn-only callbacks still drives
+    /// it: an ACK grows the window in slow start and a loss cuts it.
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_callbacks_still_drive_cubic() {
+        let now = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(100));
+        let mut cubic = Cubic::new(Arc::new(CubicConfig::default()), now, 1200);
+        let window = cubic.window();
+
+        let later = now + Duration::from_millis(100);
+        cubic.on_ack(later, now, 1200, 0, false, &rtt);
+        assert_eq!(cubic.window(), window + 1200);
+
+        cubic.on_congestion_event(later, later, false, false, 1200, 1);
+        assert!(cubic.window() < window);
     }
 }

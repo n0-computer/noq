@@ -29,7 +29,7 @@ use crate::{
     TransportError, TransportErrorCode, VarInt,
     cid_queue::CidQueue,
     config::{ServerConfig, TransportConfig},
-    congestion::Controller,
+    congestion::{Controller, PacketId},
     connection::{
         paths::PathRetransmits,
         qlog::{QlogRecvPacket, QlogSink},
@@ -94,7 +94,7 @@ pub(crate) mod spaces;
 pub use spaces::Retransmits;
 #[cfg(not(fuzzing))]
 use spaces::Retransmits;
-pub(crate) use spaces::SpaceKind;
+pub use spaces::SpaceKind;
 use spaces::{OpenStatus, PacketNumberSpace, PacketSpace, SendableFrames, SentPacket, ThinRetransmits};
 
 mod stats;
@@ -1018,6 +1018,12 @@ impl Connection {
 
         let path = vacant_entry.insert(PathState { data, prev: None });
 
+        #[cfg(test)]
+        let mut pn_space = match self.config.deterministic_packet_numbers {
+            true => spaces::PacketNumberSpace::new_deterministic(now, SpaceId::Data),
+            false => spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng),
+        };
+        #[cfg(not(test))]
         let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
         if let Some(pn) = pn {
             pn_space.dedup.insert(pn);
@@ -1444,6 +1450,12 @@ impl Connection {
 
         path.app_limited = last_packet_number.is_none() && !send_blocked;
 
+        if path.app_limited {
+            // Tell the controller now: once nothing is in flight, no ACK arrives to carry the
+            // flag before the next send.
+            let in_flight = path.in_flight.bytes;
+            path.congestion.on_app_limited(in_flight);
+        }
         if cwnd_blocked {
             path.congestion.on_cwnd_limited();
         }
@@ -3044,18 +3056,9 @@ impl Connection {
                 // ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(path, packet);
 
-                self.on_packet_acked(now, path, packet, info);
+                self.on_packet_acked(now, path, space.kind(), packet, info);
             }
         }
-
-        let largest_ackd = self.spaces[space].for_path(path).largest_acked_packet_pn;
-        let path_data = self.path_data_mut(path);
-        let app_limited = path_data.app_limited;
-        let in_flight = path_data.in_flight.bytes;
-
-        path_data
-            .congestion
-            .on_end_acks(now, in_flight, app_limited, largest_ackd);
 
         if new_largest_pn.is_some() && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
@@ -3083,6 +3086,17 @@ impl Connection {
 
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, path, true);
+
+        // The ACK ends after the losses it revealed, so the controller's per-ACK update counts
+        // them and sees the in-flight without the lost packets, as Linux runs its congestion
+        // control after marking losses.
+        let largest_ackd = self.spaces[space].for_path(path).largest_acked_packet_pn;
+        let path_data = self.path_data_mut(path);
+        let app_limited = path_data.app_limited;
+        let in_flight = path_data.in_flight.bytes;
+        path_data
+            .congestion
+            .on_end_acks(now, in_flight, app_limited, largest_ackd);
 
         // If the peer did not complete the handshake address validation the ACK could be
         // spoofed, e.g. in the Initial space. Setting the pto_count back to 0 removes the
@@ -3187,24 +3201,41 @@ impl Connection {
                 // future attempts to use ECN on new paths.
                 self.spaces[space].for_path(path).ecn_feedback = frame::EcnCounts::ZERO;
             }
-            Ok(false) => {}
-            Ok(true) => {
+            Ok(increase) => {
+                self.path_data_mut(path)
+                    .congestion
+                    .on_ecn_feedback(increase.marked, increase.ce);
+                if increase.ce == 0 {
+                    return;
+                }
                 self.path_stats.get_mut(path).congestion_events += 1;
-                self.path_data_mut(path).congestion.on_congestion_event(
-                    now,
-                    largest_sent_time,
-                    false,
-                    true,
-                    0,
-                    largest_sent_pn,
-                );
+                self.path_data_mut(path)
+                    .congestion
+                    .on_congestion_event_space(
+                        now,
+                        largest_sent_time,
+                        false,
+                        true,
+                        0,
+                        PacketId {
+                            space: space.kind(),
+                            number: largest_sent_pn,
+                        },
+                    );
             }
         }
     }
 
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
-    fn on_packet_acked(&mut self, now: Instant, path_id: PathId, pn: u64, info: SentPacket) {
+    fn on_packet_acked(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        space: SpaceKind,
+        pn: u64,
+        info: SentPacket,
+    ) {
         let path = self.path_data_mut(path_id);
         let app_limited = path.app_limited;
         path.remove_in_flight(&info);
@@ -3213,8 +3244,15 @@ impl Connection {
             // generation of the path. Otherwise we might be feeding ACKs from the previous
             // 4-tuple into our congestion controller.
             let rtt = path.rtt;
-            path.congestion
-                .on_ack(now, info.time_sent, info.size.into(), pn, app_limited, &rtt);
+            let packet = PacketId { space, number: pn };
+            path.congestion.on_packet_space_acked(
+                now,
+                info.time_sent,
+                info.size.into(),
+                packet,
+                app_limited,
+                &rtt,
+            );
         }
 
         // Update state for confirmed delivery of frames
@@ -3528,14 +3566,27 @@ impl Connection {
                 let path = self.path_data_mut(path_id);
                 path.pending |= info.path_retransmits;
                 path.mtud.on_non_probe_lost(packet, info.size);
-                path.congestion.on_packet_lost(info.size, packet, now);
+                // As for ACKs, a packet sent before the path changed tells this path's controller
+                // nothing, and it never learned of the send.
+                if info.path_generation == path.generation() {
+                    let lost = PacketId {
+                        space: pn_space.kind(),
+                        number: packet,
+                    };
+                    path.congestion.on_packet_space_lost(info.size, lost, now);
+                }
 
-                self.spaces[pn_space].for_path(path_id).lost_packets.insert(
-                    packet,
-                    LostPacket {
-                        time_sent: info.time_sent,
-                    },
-                );
+                // Only a loss that counted as congestion can later turn out to be spurious. An
+                // ACK-only packet is not in flight and raises no congestion event when lost, so
+                // its late ACK must not declare an earlier, real episode spurious.
+                if info.size != 0 {
+                    self.spaces[pn_space].for_path(path_id).lost_packets.insert(
+                        packet,
+                        LostPacket {
+                            time_sent: info.time_sent,
+                        },
+                    );
+                }
             }
 
             let path = self.path_data_mut(path_id);
@@ -3557,14 +3608,19 @@ impl Connection {
 
             if lost_ack_eliciting {
                 self.path_stats.get_mut(path_id).congestion_events += 1;
-                self.path_data_mut(path_id).congestion.on_congestion_event(
-                    now,
-                    largest_lost_sent,
-                    in_persistent_congestion,
-                    false,
-                    size_of_lost_packets,
-                    largest_lost,
-                );
+                self.path_data_mut(path_id)
+                    .congestion
+                    .on_congestion_event_space(
+                        now,
+                        largest_lost_sent,
+                        in_persistent_congestion,
+                        false,
+                        size_of_lost_packets,
+                        PacketId {
+                            space: pn_space.kind(),
+                            number: largest_lost,
+                        },
+                    );
             }
         }
 
@@ -3575,10 +3631,11 @@ impl Connection {
                 .take(packet)
                 .unwrap(); // safe: lost_mtu_probe is omitted from lost_packets, and
             // therefore must not have been removed yet
+            // A lost probe says nothing about congestion, RFC 9000 §14.4.
             self.paths
                 .get_mut(&path_id)
                 .unwrap()
-                .remove_in_flight(&info);
+                .discard_in_flight(SpaceKind::Data, packet, &info);
             self.path_data_mut(path_id).mtud.on_probe_lost();
             let path_stats = self.path_stats.get_mut(path_id);
             path_stats.lost_plpmtud_probes += 1;
@@ -4206,6 +4263,7 @@ impl Connection {
             }
         }
         self.crypto_state.spaces[space].keys = None;
+        let space_kind = space;
         let space = &mut self.spaces[space];
         let pns = space.for_path(PathId::ZERO);
         pns.time_of_last_ack_eliciting_packet = None;
@@ -4216,8 +4274,8 @@ impl Connection {
             .paths
             .get_mut(&PathId::ZERO)
             .expect("PathId::ZERO is alive while Initial/Handshake spaces exist");
-        for packet in sent_packets.into_values() {
-            path.data.remove_in_flight(&packet);
+        for (pn, packet) in sent_packets.into_iter() {
+            path.data.discard_in_flight(space_kind, pn, &packet);
         }
 
         self.set_loss_detection_timer(now, PathId::ZERO)
@@ -4677,7 +4735,7 @@ impl Connection {
 
                 let space = &mut self.spaces[SpaceId::Initial];
                 if let Some(info) = space.for_path(PathId::ZERO).take(0) {
-                    self.on_packet_acked(now, PathId::ZERO, 0, info);
+                    self.on_packet_acked(now, PathId::ZERO, SpaceKind::Initial, 0, info);
                 };
 
                 self.discard_space(now, SpaceKind::Initial); // Make sure we clean up after
@@ -4709,11 +4767,11 @@ impl Connection {
                         .for_path(PathId::ZERO)
                         .sent_packets,
                 );
-                for info in zero_rtt.into_values() {
+                for (pn, info) in zero_rtt.into_iter() {
                     self.paths
                         .get_mut(&PathId::ZERO)
                         .unwrap()
-                        .remove_in_flight(&info);
+                        .discard_in_flight(SpaceKind::Data, pn, &info);
                     self.spaces[SpaceId::Data].pending |= info.retransmits;
                 }
                 self.streams.retransmit_all_for_0rtt();
@@ -4785,11 +4843,12 @@ impl Connection {
                             let sent_packets = mem::take(
                                 &mut self.spaces[SpaceId::Data].for_path(path_id).sent_packets,
                             );
-                            for packet in sent_packets.into_values() {
-                                self.paths
-                                    .get_mut(&path_id)
-                                    .unwrap()
-                                    .remove_in_flight(&packet);
+                            for (pn, packet) in sent_packets.into_iter() {
+                                self.paths.get_mut(&path_id).unwrap().discard_in_flight(
+                                    SpaceKind::Data,
+                                    pn,
+                                    &packet,
+                                );
                             }
                         } else {
                             self.crypto_state.accepted_0rtt = true;

@@ -7,6 +7,7 @@ use core::{
     num::NonZeroUsize,
     sync::atomic::{AtomicU64, Ordering},
 };
+use std::sync::Mutex;
 
 use assert_matches::assert_matches;
 #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
@@ -28,14 +29,14 @@ use crate::{
     AckFrequencyConfig, ApplicationClose, ClientConfig, Connection, ConnectionClose,
     ConnectionError, ConnectionEvent, ConnectionHandle, ConnectionId, DEFAULT_SUPPORTED_VERSIONS,
     Datagram, DatagramEvent, Dir, Duration, EcnCodepoint, Endpoint, EndpointConfig, Event,
-    FinishError, FourTuple, HashedConnectionIdGenerator, INITIAL_MTU, Instant, MIN_INITIAL_SIZE,
-    PathEvent, PathId, PathStatus, ReadError, ReadableError, RecvStream, SendDatagramError,
-    ServerConfig,
+    FinishError, FourTuple, HashMap, HashSet, HashedConnectionIdGenerator, INITIAL_MTU, Instant,
+    MIN_INITIAL_SIZE, PathEvent, PathId, PathStatus, ReadError, ReadableError, RecvStream,
+    RttEstimator, SendDatagramError, ServerConfig,
     Side::*,
     StreamEvent, Transmit, TransportConfig, TransportError, TransportErrorCode, VarInt, WriteError,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     coding::{Decodable, Encodable},
-    congestion::{Controller, ControllerFactory, ControllerMetrics},
+    congestion::{Bbr3Config, Controller, ControllerFactory, ControllerMetrics, PacketId, Space},
     crypto::rustls::{QuicServerConfig, configured_provider},
     frame::{self, Frame, FrameStruct},
     packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PacketNumber, PartialDecode},
@@ -52,6 +53,7 @@ use util::{
     server_config, server_config_with_cert, server_crypto_with_alpn, validate_incoming,
 };
 
+mod bbr3;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod encode_decode;
 mod multipath;
@@ -3435,6 +3437,49 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
     assert_eq!(server_path_stats.congestion_events, 0);
 }
 
+/// A lost PMTU probe leaves flight without a congestion response, so the controller hears of
+/// it as discarded rather than lost, and can stop tracking it.
+/// <https://www.rfc-editor.org/rfc/rfc9000#section-14.4>
+#[test]
+fn lost_mtu_probes_reach_the_controller_as_discarded() {
+    let _guard = subscribe();
+    let factory = Arc::new(PacketRecorderFactory::default());
+    let mut transport = TransportConfig::default();
+    transport.deterministic_packet_numbers(true);
+    transport.congestion_controller_factory(factory.clone());
+    let transport = Arc::new(transport);
+
+    let mut server_cfg = server_config();
+    server_cfg.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    pair.mtu = 1200;
+    let mut client_cfg = client_config();
+    client_cfg.transport = transport;
+    let (client_ch, _) = pair.connect_with(client_cfg);
+    pair.drive();
+    let probes = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap()
+        .lost_plpmtud_probes;
+    assert_eq!(probes, 9);
+
+    // The client's controller is the first one built.
+    let log = factory.logs.lock().unwrap()[0].clone();
+    let events = check_packet_identity(&log);
+    let discarded = events
+        .iter()
+        .filter(|e| matches!(e, PacketEvent::Discarded { packet } if packet.space == Space::Data))
+        .count();
+    assert_eq!(discarded as u64, probes);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PacketEvent::Lost { .. } | PacketEvent::Congestion { .. })),
+        "a lost probe reached the controller as congestion"
+    );
+}
+
 #[test]
 fn connect_detects_mtu() {
     let _guard = subscribe();
@@ -5173,17 +5218,6 @@ impl Controller for PacingOnlyController {
         self.cwnd_limited_reports.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn on_congestion_event(
-        &mut self,
-        _now: Instant,
-        _sent: Instant,
-        _is_persistent_congestion: bool,
-        _is_ecn: bool,
-        _lost_bytes: u64,
-        _largest_lost: u64,
-    ) {
-    }
-
     fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
     fn window(&self) -> u64 {
@@ -5268,17 +5302,6 @@ struct FixedQuantumController {
 }
 
 impl Controller for FixedQuantumController {
-    fn on_congestion_event(
-        &mut self,
-        _now: Instant,
-        _sent: Instant,
-        _is_persistent_congestion: bool,
-        _is_ecn: bool,
-        _lost_bytes: u64,
-        _largest_lost: u64,
-    ) {
-    }
-
     fn on_mtu_update(&mut self, _new_mtu: u16) {}
 
     fn window(&self) -> u64 {
@@ -5356,6 +5379,651 @@ fn send_quantum_bounds_the_gso_batch() {
         datagrams <= QUANTUM_DATAGRAMS,
         "batched {datagrams} datagrams, over the {QUANTUM_DATAGRAMS} the send quantum allows"
     );
+}
+
+/// A congestion callback, as the transport reported it.
+#[derive(Debug, Clone, Copy)]
+enum PacketEvent {
+    Sent {
+        at: Instant,
+        packet: PacketId,
+    },
+    Acked {
+        sent: Instant,
+        packet: PacketId,
+    },
+    Lost {
+        packet: PacketId,
+    },
+    Discarded {
+        packet: PacketId,
+    },
+    Congestion {
+        sent: Instant,
+        largest: PacketId,
+        ecn: bool,
+    },
+    AppLimited {
+        in_flight: u64,
+    },
+    EndAcks {
+        in_flight: u64,
+    },
+    Spurious,
+}
+
+type PacketLog = Arc<Mutex<Vec<PacketEvent>>>;
+
+/// Records the per-packet congestion and starvation callbacks.
+#[derive(Debug, Clone)]
+struct PacketRecorder {
+    log: PacketLog,
+    window: u64,
+    pacing_rate: Option<u64>,
+}
+
+impl PacketRecorder {
+    fn push(&self, event: PacketEvent) {
+        self.log.lock().unwrap().push(event);
+    }
+}
+
+impl Controller for PacketRecorder {
+    fn on_packet_space_sent(&mut self, now: Instant, _bytes: u16, packet: PacketId) {
+        self.push(PacketEvent::Sent { at: now, packet });
+    }
+
+    fn on_packet_space_acked(
+        &mut self,
+        _now: Instant,
+        sent: Instant,
+        _bytes: u64,
+        packet: PacketId,
+        _app_limited: bool,
+        _rtt: &RttEstimator,
+    ) {
+        self.push(PacketEvent::Acked { sent, packet });
+    }
+
+    fn on_packet_space_lost(&mut self, _lost_bytes: u16, packet: PacketId, _now: Instant) {
+        self.push(PacketEvent::Lost { packet });
+    }
+
+    fn on_packet_discarded(&mut self, _bytes: u16, packet: PacketId) {
+        self.push(PacketEvent::Discarded { packet });
+    }
+
+    fn on_congestion_event_space(
+        &mut self,
+        _now: Instant,
+        sent: Instant,
+        _is_persistent_congestion: bool,
+        is_ecn: bool,
+        _lost_bytes: u64,
+        largest_lost: PacketId,
+    ) {
+        self.push(PacketEvent::Congestion {
+            sent,
+            largest: largest_lost,
+            ecn: is_ecn,
+        });
+    }
+
+    fn on_app_limited(&mut self, in_flight: u64) {
+        self.push(PacketEvent::AppLimited { in_flight });
+    }
+
+    fn on_end_acks(
+        &mut self,
+        _now: Instant,
+        in_flight: u64,
+        _app_limited: bool,
+        _largest_packet_num_acked: Option<u64>,
+    ) {
+        self.push(PacketEvent::EndAcks { in_flight });
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        self.push(PacketEvent::Spurious);
+    }
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        self.window
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        ControllerMetrics {
+            congestion_window: self.window,
+            ssthresh: None,
+            pacing_rate: self.pacing_rate,
+            ..Default::default()
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.window
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Gives every controller it builds, one per path per side, a log of its own.
+#[derive(Default)]
+struct PacketRecorderFactory {
+    logs: Mutex<Vec<PacketLog>>,
+    /// The congestion window every controller reports; effectively unlimited if unset
+    window: Option<u64>,
+    /// The pacing rate in bytes/sec every controller reports; derived from the window if unset
+    pacing_rate: Option<u64>,
+}
+
+impl ControllerFactory for PacketRecorderFactory {
+    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+        let log = PacketLog::default();
+        self.logs.lock().unwrap().push(log.clone());
+        Box::new(PacketRecorder {
+            log,
+            window: self.window.unwrap_or(u64::MAX / 2),
+            pacing_rate: self.pacing_rate,
+        })
+    }
+}
+
+/// Asserts every ACK, loss, and congestion event in one controller's log names a packet that
+/// controller sent, ACKs and congestion events carry that packet's own send time, a loss-driven
+/// congestion event ends with a packet just reported lost, and no packet is resolved twice.
+/// Returns the log for scenario-specific checks.
+fn check_packet_identity(log: &PacketLog) -> Vec<PacketEvent> {
+    let events = log.lock().unwrap().clone();
+    let mut sent = HashMap::new();
+    let mut resolved = HashSet::new();
+    let mut lost = HashSet::new();
+    for event in &events {
+        match *event {
+            PacketEvent::Sent { at, packet } => {
+                assert!(sent.insert(packet, at).is_none(), "{packet:?} sent twice");
+            }
+            PacketEvent::Acked { sent: at, packet } => {
+                assert_eq!(
+                    sent.get(&packet),
+                    Some(&at),
+                    "{packet:?} acked with another send time"
+                );
+                assert!(resolved.insert(packet), "{packet:?} resolved twice");
+            }
+            PacketEvent::Lost { packet } => {
+                assert!(sent.contains_key(&packet), "{packet:?} lost but never sent");
+                assert!(resolved.insert(packet), "{packet:?} resolved twice");
+                lost.insert(packet);
+            }
+            PacketEvent::Discarded { packet } => {
+                assert!(
+                    sent.contains_key(&packet),
+                    "{packet:?} discarded but never sent"
+                );
+                assert!(resolved.insert(packet), "{packet:?} resolved twice");
+            }
+            PacketEvent::Congestion {
+                sent: at,
+                largest,
+                ecn,
+            } => {
+                assert_eq!(
+                    sent.get(&largest),
+                    Some(&at),
+                    "{largest:?} congested with another send time"
+                );
+                assert!(
+                    ecn || lost.contains(&largest),
+                    "{largest:?} congested but not lost"
+                );
+            }
+            PacketEvent::AppLimited { .. }
+            | PacketEvent::EndAcks { .. }
+            | PacketEvent::Spurious => {}
+        }
+    }
+    events
+}
+
+/// Packet numbers restart in each space, so the handshake reuses Initial 0 and Handshake 0 in
+/// one coalesced datagram. Every callback the transport makes must say which one it means, through
+/// a lost server flight, ECN marks on the handshake, key discard, and application data.
+#[test]
+fn congestion_callbacks_identify_packets_across_spaces() {
+    let _guard = subscribe();
+    let factory = Arc::new(PacketRecorderFactory::default());
+    let mut transport = TransportConfig::default();
+    transport.deterministic_packet_numbers(true);
+    transport.congestion_controller_factory(factory.clone());
+    let transport = Arc::new(transport);
+
+    let mut server_cfg = server_config();
+    server_cfg.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    let mut client_cfg = client_config();
+    client_cfg.transport = transport;
+
+    let client_ch = pair.begin_connect(client_cfg);
+    // Mark the ClientHello and the server's first flight, then drop that flight so the server
+    // retransmits and declares the originals lost.
+    pair.congestion_experienced = true;
+    pair.drive_client();
+    pair.drive_server();
+    pair.congestion_experienced = false;
+    pair.client.inbound.clear();
+    pair.drive();
+    assert!(!pair.client_conn_mut(client_ch).is_handshaking());
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 16 * 1024])
+        .unwrap();
+    pair.drive();
+
+    let logs = factory.logs.lock().unwrap().clone();
+    assert_eq!(logs.len(), 2, "one controller per side");
+    let logs: Vec<_> = logs.iter().map(check_packet_identity).collect();
+
+    // The server coalesces its first Initial and Handshake packets, both numbered 0.
+    let coalesced = |events: &Vec<PacketEvent>| {
+        let sent_at = |space| {
+            events.iter().find_map(|e| match *e {
+                PacketEvent::Sent { at, packet } if packet == PacketId { space, number: 0 } => {
+                    Some(at)
+                }
+                _ => None,
+            })
+        };
+        sent_at(Space::Initial).is_some() && sent_at(Space::Initial) == sent_at(Space::Handshake)
+    };
+    assert!(
+        logs.iter().any(coalesced),
+        "no coalesced Initial 0 and Handshake 0"
+    );
+
+    let events: Vec<_> = logs.into_iter().flatten().collect();
+    for space in [Space::Initial, Space::Handshake, Space::Data] {
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PacketEvent::Acked { packet, .. } if packet.space == space)),
+            "no ACK reported in {space:?}"
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PacketEvent::Lost { packet } if packet.space != Space::Data)),
+        "no handshake loss reported"
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, PacketEvent::Congestion { largest, ecn: false, .. } if largest.space != Space::Data)
+        ),
+        "no handshake loss congestion reported"
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, PacketEvent::Congestion { largest, ecn: true, .. } if largest.space != Space::Data)
+        ),
+        "no handshake ECN congestion reported"
+    );
+}
+
+/// A Retry acknowledges the client's first Initial packet without an ACK frame. That inferred
+/// ACK must name Initial 0 too, not packet 0 of another space.
+#[test]
+fn congestion_callbacks_identify_the_initial_a_retry_acks() {
+    let _guard = subscribe();
+    let factory = Arc::new(PacketRecorderFactory::default());
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(factory.clone());
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    pair.connect_with(client_cfg);
+
+    let logs = factory.logs.lock().unwrap().clone();
+    assert_eq!(logs.len(), 1, "only the client records");
+    let initial_0 = PacketId {
+        space: Space::Initial,
+        number: 0,
+    };
+    assert!(
+        check_packet_identity(&logs[0])
+            .iter()
+            .any(|e| matches!(e, PacketEvent::Acked { packet, .. } if *packet == initial_0)),
+        "the Retry did not ack Initial 0"
+    );
+}
+
+/// Connects a pair whose controllers record their callbacks, returning the client's log.
+fn recorded_pair(factory: PacketRecorderFactory) -> (Pair, ConnectionHandle, PacketLog) {
+    let factory = Arc::new(factory);
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(factory.clone());
+    let transport = Arc::new(transport);
+
+    let mut server_cfg = server_config();
+    server_cfg.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    let mut client_cfg = client_config();
+    client_cfg.transport = transport;
+    let (client_ch, _) = pair.connect_with(client_cfg);
+
+    // The client builds its controller before the server hears of it.
+    let log = factory.logs.lock().unwrap()[0].clone();
+    (pair, client_ch, log)
+}
+
+/// Counts the congestion events one controller's log reports for CE marks.
+fn ce_events(log: &PacketLog) -> usize {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, PacketEvent::Congestion { ecn: true, .. }))
+        .count()
+}
+
+/// ACKs keep carrying the CE count after the marks stop, but only an increase is a congestion
+/// event, so a controller never answers the same marks twice.
+#[test]
+fn old_ce_marks_report_no_new_congestion() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, log) = recorded_pair(Default::default());
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 8 * 1024])
+        .unwrap();
+    pair.congestion_experienced = true;
+    pair.drive_client();
+    pair.congestion_experienced = false;
+    pair.drive();
+    let marked = ce_events(&log);
+    assert!(marked > 0);
+
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+    pair.drive();
+    assert_eq!(ce_events(&log), marked);
+    assert!(pair.client_conn_mut(client_ch).using_ecn());
+}
+
+/// A path that starts bleaching the ECN field or re-marking it ECT(1) reports no CE, though the
+/// bottleneck marks every packet, and re-marking fails validation, so the sender stops using
+/// ECN. Bleaching is only caught once an ACK's count increase falls short of its ACK ranges,
+/// which may not happen within this transfer.
+#[test]
+fn invalid_ecn_feedback_reports_no_congestion() {
+    let _guard = subscribe();
+    for rewrite in [None, Some(EcnCodepoint::Ect1)] {
+        let (mut pair, client_ch, log) = recorded_pair(Default::default());
+        assert!(pair.client_conn_mut(client_ch).using_ecn());
+        pair.congestion_experienced = true;
+        pair.rewrite_ecn = Some(rewrite);
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s)
+            .write(&[42; 16 * 1024])
+            .unwrap();
+        pair.drive();
+        assert_eq!(ce_events(&log), 0, "{rewrite:?}");
+        if rewrite.is_some() {
+            assert!(!pair.client_conn_mut(client_ch).using_ecn());
+        }
+    }
+}
+
+/// Sends with `send`, lets it deliver, then sends again after an idle gap. With nothing in
+/// flight no ACK arrives during the gap, so the empty poll that follows the last ACK must tell
+/// the controller of starvation before the resumed send.
+fn check_starvation_reported_before_resumed_send(send: impl Fn(&mut Pair, ConnectionHandle)) {
+    let _guard = subscribe();
+    let (mut pair, client_ch, log) = recorded_pair(Default::default());
+    send(&mut pair, client_ch);
+    pair.drive();
+
+    pair.time += Duration::from_millis(20);
+    let resumed_at = pair.time;
+    send(&mut pair, client_ch);
+    pair.drive_client();
+
+    let events = check_packet_identity(&log);
+    let resumed = events
+        .iter()
+        .position(|e| matches!(e, PacketEvent::Sent { at, .. } if *at >= resumed_at))
+        .expect("resumed send");
+    let last_signal = events[..resumed].iter().rfind(|e| {
+        matches!(
+            e,
+            PacketEvent::Acked { .. } | PacketEvent::AppLimited { .. }
+        )
+    });
+    assert_matches!(last_signal, Some(PacketEvent::AppLimited { in_flight: 0 }));
+}
+
+#[test]
+fn stream_starvation_reported_before_resumed_send() {
+    check_starvation_reported_before_resumed_send(|pair, ch| {
+        let s = pair.client_streams(ch).open(Dir::Uni).unwrap();
+        pair.client_send(ch, s).write(&[42; 1000]).unwrap();
+    });
+}
+
+/// The losses an ACK reveals reach the controller before that ACK ends, so its per-ACK model
+/// update sees them, and the in-flight it reports no longer counts the lost packets.
+#[test]
+fn ack_losses_precede_the_end_of_the_ack() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, log) = recorded_pair(PacketRecorderFactory::default());
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[42; 12_000]).unwrap();
+    pair.drive_client();
+    // The first datagram of the burst is lost; the later ones reveal it.
+    assert!(pair.server.inbound.pop_first().is_some());
+    pair.drive();
+
+    let events = check_packet_identity(&log);
+    let lost = events
+        .iter()
+        .position(|e| matches!(e, PacketEvent::Lost { .. }))
+        .expect("a loss was declared");
+    let acked = events[..lost]
+        .iter()
+        .rposition(|e| matches!(e, PacketEvent::Acked { .. }))
+        .expect("an ACK revealed the loss");
+    assert!(
+        !events[acked..lost]
+            .iter()
+            .any(|e| matches!(e, PacketEvent::EndAcks { .. })),
+        "the ACK ended before its losses were reported: {:?}",
+        &events[acked..]
+    );
+    let end = lost
+        + events[lost..]
+            .iter()
+            .position(|e| matches!(e, PacketEvent::EndAcks { .. }))
+            .expect("the ACK ended");
+    // Nothing else is in flight once the lost packet no longer counts.
+    assert_matches!(events[end], PacketEvent::EndAcks { in_flight: 0 });
+}
+
+/// A late ACK-only packet does not raise a spurious congestion event.
+///
+/// An ACK-only packet carries no congestion signal when it is lost, so the transport raises no
+/// congestion event for it. Its late arrival must not declare a spurious one either, which would
+/// make a controller undo an older, real episode.
+#[test]
+fn late_ack_only_packet_is_not_a_spurious_loss() {
+    let _guard = subscribe();
+    let factory = Arc::new(PacketRecorderFactory::default());
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(factory.clone());
+    let transport = Arc::new(transport);
+    let mut server_cfg = server_config();
+    server_cfg.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    let mut client_cfg = client_config();
+    client_cfg.transport = transport;
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+    let log = factory.logs.lock().unwrap()[0].clone();
+    pair.drive();
+
+    // The client acknowledges the server's data with an ACK-only packet, which is held back.
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[42; 100]).unwrap();
+    pair.drive_server();
+    pair.drive_client();
+    pair.time += Duration::from_millis(100);
+    pair.drive_client();
+    let (_, ack_only) = pair
+        .server
+        .inbound
+        .pop_last()
+        .expect("the client sent an ACK");
+    let before = log.lock().unwrap().len();
+
+    // Later data from the client is acknowledged, so the ACK-only packet is declared lost.
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    for _ in 0..4 {
+        pair.client_send(client_ch, s).write(&[42; 1000]).unwrap();
+        pair.drive_client();
+    }
+    pair.drive();
+    assert!(
+        pair.client_conn_mut(client_ch).stats().lost_packets > 0,
+        "the ACK-only packet was not declared lost"
+    );
+
+    // It arrives after all, and the server's next ACK covers it.
+    let now = pair.time;
+    pair.server.inbound.push(now, ack_only);
+    pair.client_send(client_ch, s).write(&[42; 1000]).unwrap();
+    pair.drive();
+
+    let events = log.lock().unwrap()[before..].to_vec();
+    assert!(
+        !events.iter().any(|e| matches!(e, PacketEvent::Spurious)),
+        "a late ACK-only packet raised a spurious congestion event: {events:?}"
+    );
+}
+
+/// Losses of packets sent on a path before it migrated do not reach the controller of the
+/// migrated path, as their ACKs do not.
+#[test]
+fn old_path_losses_stay_off_the_migrated_path() {
+    let _guard = subscribe();
+    let factory = Arc::new(PacketRecorderFactory::default());
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(factory.clone());
+    let transport = Arc::new(transport);
+    let mut server_cfg = server_config();
+    server_cfg.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    let mut client_cfg = client_config();
+    client_cfg.transport = transport;
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+    pair.drive();
+    let server_log = factory.logs.lock().unwrap()[1].clone();
+
+    // The server's data on the old path never arrives.
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(&[42; 4000]).unwrap();
+    pair.drive_server();
+    pair.client.inbound.clear();
+    let old_path_sent: HashSet<PacketId> = server_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            PacketEvent::Sent { packet, .. } => Some(*packet),
+            _ => None,
+        })
+        .collect();
+
+    // The client moves, and the server follows it to the new address.
+    pair.routes.as_basic_mut().passive_migration(Client);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+    pair.drive_server();
+    pair.drive();
+
+    // The address change gave the path a fresh controller, as RFC 9000 section 9.4 asks.
+    let logs = factory.logs.lock().unwrap().clone();
+    assert_eq!(logs.len(), 3, "the migrated path has its own controller");
+    let events = logs[2].lock().unwrap().clone();
+    let stray: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, PacketEvent::Lost { packet } if old_path_sent.contains(packet)))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "old-path losses reached the new path: {stray:?}"
+    );
+}
+
+#[test]
+fn datagram_starvation_reported_before_resumed_send() {
+    check_starvation_reported_before_resumed_send(|pair, ch| {
+        pair.client_datagrams(ch)
+            .send(Bytes::from_static(&[42; 1000]), true)
+            .unwrap();
+    });
+}
+
+/// Writes a backlog that `factory`'s controllers hold back, and checks it never reports
+/// starvation.
+fn check_blocked_backlog_is_not_app_limited(factory: PacketRecorderFactory) {
+    let _guard = subscribe();
+    let (mut pair, client_ch, log) = recorded_pair(factory);
+    // The handshake can drain the pacer, and how far depends on its random sizes. Refill it so
+    // the backlog always starts sending before it is held back.
+    pair.time += Duration::from_millis(100);
+    pair.drive();
+    let before = log.lock().unwrap().len();
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+    pair.drive_client();
+
+    let events = log.lock().unwrap()[before..].to_vec();
+    assert!(events.iter().any(|e| matches!(e, PacketEvent::Sent { .. })));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, PacketEvent::AppLimited { .. })),
+        "a blocked backlog reported starvation"
+    );
+}
+
+#[test]
+fn window_blocked_backlog_is_not_app_limited() {
+    check_blocked_backlog_is_not_app_limited(PacketRecorderFactory {
+        window: Some(12_000),
+        ..Default::default()
+    });
+}
+
+#[test]
+fn pacing_blocked_backlog_is_not_app_limited() {
+    // 1 Mbit/s holds the backlog back long before the unlimited window fills.
+    check_blocked_backlog_is_not_app_limited(PacketRecorderFactory {
+        pacing_rate: Some(125_000),
+        ..Default::default()
+    });
 }
 
 /// This test used to fail due to incorrectly encoding frame::MaybeFrame::None
@@ -5550,12 +6218,92 @@ fn throughput() -> TestResult {
             BwLimitConfig {
                 bytes_per_second: BPS_LIMIT,
                 buffer_size: 50 * 1500, // buffer that fits ~50 full packets
+                marks_ce: true,
                 latency: Duration::from_millis(3),
             },
         ))
         .connect();
 
-    let mut bytes_to_send = TOTAL_BYTES;
+    let time = upload(&mut pair, TOTAL_BYTES)?;
+    let bytes_per_second = TOTAL_BYTES as f64 / time.as_secs_f64();
+    info!(?time, bytes_per_second);
+
+    let expected_bps = BPS_LIMIT as f64;
+    // Less than 2% deviation from the BPS limit
+    assert!(
+        (bytes_per_second - expected_bps).abs() / expected_bps < 0.05,
+        "deviated too far from expected throughput limit"
+    );
+
+    Ok(())
+}
+
+/// A 1 MB/s bottleneck with a 20ms RTT and a one-BDP buffer carries a BBR upload, once marking
+/// CE at half full and once only tail-dropping when full. BBR answers the marks, so the marking
+/// run holds a shorter queue with fewer drops at the dropping run's goodput. Startup waits for
+/// two heavily marked rounds before it stops, so the marking run drops a few packets as Startup
+/// overshoots.
+#[test]
+fn bbr_marking_versus_dropping() -> TestResult {
+    const TOTAL_BYTES: usize = 4_000_000;
+    const BPS_LIMIT: u64 = 1_000_000;
+
+    let _guard = subscribe();
+    let run = |marks_ce| -> TestResult<_> {
+        let mut transport = TransportConfig::default();
+        transport.deterministic_packet_numbers(true);
+        let mut bbr3 = Bbr3Config::default();
+        bbr3.probe_rng_seed([3; 16]);
+        transport.congestion_controller_factory(Arc::new(bbr3));
+        let mut pair = ConnPair::builder()
+            .with_transport_cfg(transport)
+            .with_routes(BwLimitedRouting::new(
+                Pair::CLIENT_ADDR,
+                Pair::SERVER_ADDR,
+                Instant::now(),
+                BwLimitConfig {
+                    bytes_per_second: BPS_LIMIT,
+                    buffer_size: 20_000,
+                    marks_ce,
+                    latency: Duration::from_millis(10),
+                },
+            ))
+            .connect();
+        let time = upload(&mut pair, TOTAL_BYTES)?;
+        let goodput = TOTAL_BYTES as f64 / time.as_secs_f64();
+        let ecn = pair.conn(Client).using_ecn();
+        let queue = pair.routes.as_bw_limited().client_to_server();
+        info!(
+            marks_ce,
+            ecn,
+            goodput,
+            mean_delay = ?queue.mean_delay(),
+            max_delay = ?queue.max_delay,
+            dropped = queue.dropped,
+            marked = queue.marked,
+            congested = ?queue.congested,
+        );
+        assert!(ecn);
+        Ok((goodput, queue.clone()))
+    };
+
+    let (marking_goodput, marking) = run(true)?;
+    let (dropping_goodput, dropping) = run(false)?;
+    // Measured at 4.0ms mean delay for marking and 7.6ms for dropping, 0.78s and 1.66s past the
+    // marking threshold, and 27 drops when marking against 57 when dropping. The drops rose
+    // from 12 and 40 when Startup began to keep its round's largest ACK aggregation. The
+    // controller before classic ECN dropped 44 packets when marking, at 7.4ms and 1.6s.
+    assert!(marking.marked > 0);
+    assert!(marking.dropped * 2 < dropping.dropped);
+    assert!(marking.mean_delay() * 3 < dropping.mean_delay() * 2);
+    assert!(marking.congested * 3 < dropping.congested * 2);
+    assert!(marking_goodput > 0.9 * dropping_goodput);
+    Ok(())
+}
+
+/// Uploads `total` bytes from client to server, returning how long it took.
+fn upload(pair: &mut ConnPair, total: usize) -> TestResult<Duration> {
+    let mut bytes_to_send = total;
     let mut bytes_received = 0;
 
     let start = pair.time;
@@ -5582,20 +6330,8 @@ fn throughput() -> TestResult {
     }
 
     assert_eq!(bytes_to_send, 0);
-    assert_eq!(bytes_received, TOTAL_BYTES);
-
-    let time = pair.time.saturating_duration_since(start);
-    let bytes_per_second = TOTAL_BYTES as f64 / time.as_secs_f64();
-    info!(bytes_received, ?time, bytes_per_second);
-
-    let expected_bps = BPS_LIMIT as f64;
-    // Less than 2% deviation from the BPS limit
-    assert!(
-        (bytes_per_second - expected_bps).abs() / expected_bps < 0.05,
-        "deviated too far from expected throughput limit"
-    );
-
-    Ok(())
+    assert_eq!(bytes_received, total);
+    Ok(pair.time.saturating_duration_since(start))
 }
 
 const ZEROES: [u8; 10_000] = [0u8; 10_000];
@@ -5875,6 +6611,68 @@ fn qlog_packet_lost_trigger() {
             PacketLostTrigger::ReorderingThreshold
         ]
     );
+}
+
+/// Connects at an initial MTU of `mtu` with MTU discovery off under `controller`, and returns
+/// whether the handshake finished within five seconds.
+fn handshake_at_initial_mtu(
+    mtu: u16,
+    controller: Arc<dyn ControllerFactory + Send + Sync>,
+) -> bool {
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(mtu);
+    transport.mtu_discovery_config(None);
+    transport.congestion_controller_factory(controller);
+    let transport = Arc::new(transport);
+    let mut server_cfg = server_config();
+    server_cfg.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    let mut client_cfg = client_config();
+    client_cfg.transport = transport;
+    let client_ch = pair.begin_connect(client_cfg);
+    let deadline = pair.time + Duration::from_secs(5);
+    while pair.time < deadline {
+        pair.drive_client();
+        pair.drive_server();
+        if !pair.client_conn_mut(client_ch).is_handshaking() {
+            return true;
+        }
+        let next = [pair.client.next_wakeup(), pair.server.next_wakeup()]
+            .into_iter()
+            .flatten()
+            .min();
+        pair.time = match next {
+            Some(next) if next > pair.time => next,
+            _ => pair.time + Duration::from_millis(1),
+        };
+    }
+    false
+}
+
+/// A congestion window below one datagram blocks the client's first Initial, and nothing in
+/// flight can open it, so the handshake would hang until the idle timeout. Every controller
+/// starts at a window of at least two datagrams (RFC 9002, Section 7.2).
+#[test]
+fn handshake_with_initial_mtu_above_initial_window() {
+    let _guard = subscribe();
+    // Above the 14720-byte default initial window, and not a whole fraction of it.
+    const MTU: u16 = 16_000;
+    let mut bbr3 = Bbr3Config::default();
+    bbr3.probe_rng_seed([3; 16]);
+    let controllers: [(&str, Arc<dyn ControllerFactory + Send + Sync>); 3] = [
+        ("cubic", Arc::new(crate::congestion::CubicConfig::default())),
+        (
+            "new_reno",
+            Arc::new(crate::congestion::NewRenoConfig::default()),
+        ),
+        ("bbr3", Arc::new(bbr3)),
+    ];
+    for (name, controller) in controllers {
+        assert!(
+            handshake_at_initial_mtu(MTU, controller),
+            "{name}: handshake at a {MTU}-byte initial MTU did not finish"
+        );
+    }
 }
 
 /// Builds an encrypted client Initial packet padded to `size` bytes.

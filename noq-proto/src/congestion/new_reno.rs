@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::any::Any;
 
-use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
+use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory, PacketId};
 use crate::Instant;
 use crate::connection::RttEstimator;
 
@@ -24,9 +24,12 @@ pub struct NewReno {
 
 impl NewReno {
     /// Construct a state using the given `config` and current time `now`
+    ///
+    /// The window starts at the configured initial window, or at the minimum window of two
+    /// datagrams of `current_mtu` if that is larger, so the first datagram always fits.
     pub fn new(config: Arc<NewRenoConfig>, now: Instant, current_mtu: u16) -> Self {
         Self {
-            window: config.initial_window,
+            window: config.initial_window.max(2 * u64::from(current_mtu)),
             ssthresh: u64::MAX,
             recovery_start_time: now,
             current_mtu: current_mtu as u64,
@@ -41,12 +44,12 @@ impl NewReno {
 }
 
 impl Controller for NewReno {
-    fn on_ack(
+    fn on_packet_space_acked(
         &mut self,
         _now: Instant,
         sent: Instant,
         bytes: u64,
-        _pn: u64,
+        _packet: PacketId,
         app_limited: bool,
         _rtt: &RttEstimator,
     ) {
@@ -83,14 +86,14 @@ impl Controller for NewReno {
         }
     }
 
-    fn on_congestion_event(
+    fn on_congestion_event_space(
         &mut self,
         now: Instant,
         sent: Instant,
         is_persistent_congestion: bool,
         _is_ecn: bool,
         _lost_bytes: u64,
-        _largest_lost_pn: u64,
+        _largest_lost: PacketId,
     ) {
         if sent <= self.recovery_start_time {
             return;
@@ -104,6 +107,39 @@ impl Controller for NewReno {
         if is_persistent_congestion {
             self.window = self.minimum_window();
         }
+    }
+
+    // The pn-only callbacks are deprecated, but a controller wrapping this one may still forward
+    // them. They keep working, with packets numbered in the Data space as before.
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.on_packet_space_acked(now, sent, bytes, PacketId::data(pn), app_limited, rtt);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost_pn: u64,
+    ) {
+        self.on_congestion_event_space(
+            now,
+            sent,
+            is_persistent_congestion,
+            is_ecn,
+            lost_bytes,
+            PacketId::data(largest_lost_pn),
+        );
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -130,7 +166,7 @@ impl Controller for NewReno {
     }
 
     fn initial_window(&self) -> u64 {
-        self.config.initial_window
+        self.config.initial_window.max(self.minimum_window())
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -149,6 +185,9 @@ impl NewRenoConfig {
     /// Default limit on the amount of outstanding data in bytes.
     ///
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
+    ///
+    /// The controller starts at no less than two datagrams of the current MTU, so a large initial
+    /// MTU cannot leave the first datagram blocked.
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
         self.initial_window = value;
         self
@@ -173,5 +212,30 @@ impl Default for NewRenoConfig {
 impl ControllerFactory for NewRenoConfig {
     fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(NewReno::new(self, now, current_mtu))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Duration;
+
+    /// A controller that wraps NewReno and forwards the deprecated pn-only callbacks still drives
+    /// it: an ACK grows the window in slow start and a loss cuts it.
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_callbacks_still_drive_new_reno() {
+        let now = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(100));
+        let mut reno = NewReno::new(Arc::new(NewRenoConfig::default()), now, 1200);
+        let window = reno.window();
+
+        let sent = now + Duration::from_millis(1);
+        let later = now + Duration::from_millis(100);
+        reno.on_ack(later, sent, 1200, 0, false, &rtt);
+        assert_eq!(reno.window(), window + 1200);
+
+        reno.on_congestion_event(later, later, false, false, 1200, 1);
+        assert!(reno.window() < window);
     }
 }

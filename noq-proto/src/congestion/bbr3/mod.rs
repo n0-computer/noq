@@ -7,21 +7,22 @@ use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg32;
 
 use crate::RttEstimator;
-use crate::congestion::bbr3::max_filter::MaxFilter;
-use crate::congestion::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory, ControllerMetrics};
+use crate::congestion::bbr3::max_filter::{MaxBwFilter, MaxFilter};
+use crate::congestion::{
+    BASE_DATAGRAM_SIZE, Controller, ControllerFactory, ControllerMetrics, PacketId,
+};
 use crate::connection::SpaceKind;
 use crate::{Duration, Instant, math};
-
-/// equivalent to BBR.MaxBwFilterLen <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.10>
-const MAX_BW_FILTER_LEN: usize = 2;
 
 /// equivalent to BBR.ExtraAckedFilterLen <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.11>
 const EXTRA_ACKED_FILTER_LEN: usize = 10;
 
-/// safety mechanism to flag packets as stale within our tracking VecDeque. rounds refer to <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.1>.
-/// The value of 10 rounds is picked because normally after max(kTimeThreshold * max(smoothed_rtt, latest_rtt), kGranularity) <https://datatracker.ietf.org/doc/html/rfc9002#section-6.1.2>
-/// the packet should have been declared lost already, this is just to guarantee that the VecDeque
-/// doesn't grow indefinitely.
+/// Number of rounds after which BBR stops tracking a packet that was neither acknowledged nor
+/// declared lost.
+///
+/// QUIC declares a packet lost within about one RTT
+/// <https://datatracker.ietf.org/doc/html/rfc9002#section-6.1.2>, so this only keeps the tracking
+/// queue from growing without bound if the transport never reports a packet's fate.
 const ROUND_COUNT_WINDOW: u64 = 10;
 
 /// the minimum for the maximum datagram size <https://datatracker.ietf.org/doc/html/rfc9000#section-14>
@@ -76,10 +77,6 @@ const PROBE_RTT_CWND_GAIN: f64 = 0.5;
 /// ProbeRTT state holds C.inflight to BBR.MinPipeCwnd or fewer packets: 200 ms.
 const PROBE_RTT_DURATION_MS: u64 = 200;
 
-/// equivalent to BBR.ProbeRTTInterval: A constant specifying the minimum time interval between
-/// ProbeRTT states: 5 secs.
-const PROBE_RTT_INTERVAL_SEC: u64 = 5;
-
 /// equivalent to BBR.LossThresh: A constant specifying the maximum tolerated per-round-trip packet
 /// loss rate when probing for bandwidth (the default is 2%).
 const LOSS_THRESH: f64 = 0.02;
@@ -95,8 +92,9 @@ const BETA: f64 = 0.7;
 const HEADROOM: f64 = 0.15;
 
 /// equivalent to BBR.MinRTTFilterLen: A constant specifying the length of the BBR.min_rtt min
-/// filter window, BBR.MinRTTFilterLen is 10 secs.
-const MIN_RTT_FILTER_LEN: u64 = 10;
+/// filter window, BBR.MinRTTFilterLen is 10 secs. Its expiry also schedules ProbeRTT.
+/// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-2.16.1>
+const MIN_RTT_FILTER_LEN_SEC: u64 = 10;
 
 /// multiplier used to check growth when validating if the full bandwidth has been reached
 /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.1.2-6>
@@ -110,6 +108,14 @@ const MAX_FULL_BW_COUNT: u64 = 3;
 /// estimator is allowed to exit STARTUP.
 /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.1.3>
 const STARTUP_FULL_LOSS_CNT: u64 = 6;
+
+/// The fraction of a round's packets that must be CE-marked for the round to count towards
+/// leaving STARTUP on ECN, as Linux BBRv3's `bbr_ecn_thresh` (50 %).
+const STARTUP_ECN_THRESH: f64 = 0.5;
+
+/// Consecutive rounds at or above [`STARTUP_ECN_THRESH`] that end STARTUP, as Linux BBRv3's
+/// `bbr_full_ecn_cnt`.
+const STARTUP_FULL_ECN_CNT: u32 = 2;
 
 /// when setting `bw_probe_up_rounds` when raising our inflight long term slope we don't go above
 /// this <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
@@ -170,20 +176,6 @@ enum BbrState {
     ProbeRtt,
 }
 
-/// Ack phases used during ProbeBW states
-/// equivalent to BBR.ack_phase states <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6>
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum AckPhase {
-    /// equivalent to ACKS_PROBE_STARTING
-    ProbeStarting,
-    /// equivalent to ACKS_PROBE_STOPPING
-    ProbeStopping,
-    /// equivalent to ACKS_REFILLING
-    Refilling,
-    /// equivalent to ACKS_PROBE_FEEDBACK
-    ProbeFeedback,
-}
-
 /// Description of a packet for the purposes of analysis through BBR3
 /// all volumes of data use bytes, all rates of data use bytes/sec
 /// equivalent to P <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-4.1.2.1.2>
@@ -213,14 +205,11 @@ struct BbrPacket {
     size: u16,
     /// equivalent to P.lost: C.lost when the packet was sent
     lost: u64,
-    /// used to flag acknowledgement within our VecDeque, a packet can be flagged lost after having
-    /// been flagged acknowledged hence the necessity of this flag being set before we remove
-    /// it from packets.
+    /// Whether the packet was acknowledged. It stays in the queue until every older packet has
+    /// been acknowledged or declared lost, so the queue stays ordered for binary search.
     acknowledged: bool,
-    /// once a packet has been acknowledged on a given round it is marked for removal on the next
-    /// round.
-    stale: bool,
-    /// used to mark packets stale if they're far from the current round <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.1>
+    /// `BBR.round_count` when the packet was sent, to stop tracking packets whose fate the
+    /// transport never reports after [`ROUND_COUNT_WINDOW`] rounds.
     round_count: u64,
 }
 
@@ -255,9 +244,6 @@ struct BbrRateSample {
     /// that has just been ACKed (the most recently sent packet among packets ACKed by the ACK
     /// that was just received).
     tx_in_flight: u64,
-    /// equivalent to RS.newly_acked: The volume of data in bytes cumulatively or selectively
-    /// acknowledged upon the ACK that was just received.
-    newly_acked: u64,
     /// equivalent to RS.lost: The volume of data in bytes that was declared lost between the
     /// transmission and acknowledgment of the packet that has just been ACKed (the most
     /// recently sent packet among packets ACKed by the ACK that was just received).
@@ -268,13 +254,57 @@ struct BbrRateSample {
     last_packet: BbrPacket,
 }
 
+/// The part of a rate sample that judges whether inflight went too high.
+///
+/// An ACK's sample takes it from the newest packet the ACK delivered. A loss takes it from the
+/// lost packet alone, as Linux's `bbr_skb_marked_lost` does, so judging a loss leaves the ACK's
+/// sample as it was.
+#[derive(Debug, Clone, Copy)]
+struct InflightSample {
+    /// equivalent to RS.tx_in_flight: C.inflight just after the packet was sent.
+    tx_in_flight: u64,
+    /// equivalent to RS.lost: the bytes declared lost since the packet was sent.
+    lost: u64,
+    /// equivalent to RS.is_app_limited: whether the packet was sent while application-limited.
+    is_app_limited: bool,
+}
+
+impl InflightSample {
+    /// equivalent to IsInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
+    fn is_too_high(&self) -> bool {
+        self.lost as f64 > self.tx_in_flight as f64 * LOSS_THRESH
+    }
+
+    /// equivalent to BBRInflightAtLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
+    ///
+    /// Returns the inflight at which losses crossed `LOSS_THRESH`, part way through the lost
+    /// packet of `packet_size` bytes.
+    fn inflight_at_loss(&self, packet_size: u64) -> u64 {
+        let inflight_prev = self.tx_in_flight.saturating_sub(packet_size) as f64;
+        let lost_prev = self.lost.saturating_sub(packet_size) as f64;
+        let lost_prefix = (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
+        (inflight_prev + lost_prefix) as u64
+    }
+}
+
+impl From<BbrRateSample> for InflightSample {
+    fn from(rs: BbrRateSample) -> Self {
+        Self {
+            tx_in_flight: rs.tx_in_flight,
+            lost: rs.lost,
+            is_app_limited: rs.is_app_limited,
+        }
+    }
+}
+
 /// Experimental! Use at your own risk.
 ///
 /// Aims for reduced buffer bloat and improved performance over high bandwidth-delay product
-/// networks. Based on <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html>
-/// equivalent to a combination of BBR and C states
-/// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.4>
-/// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.1>
+/// networks. Follows <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html>, and Linux
+/// BBRv3 where the draft leaves a choice; the comments name each deviation. Links to older
+/// draft versions cite where a constant or step was first defined.
+///
+/// The fields are the draft's BBR and C state.
 #[derive(Debug, Clone)]
 pub struct Bbr3 {
     /// equivalent to C.SMSS The Sender Maximum Send Size in bytes. <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.1>
@@ -300,8 +330,7 @@ pub struct Bbr3 {
     /// cleared when the round advances.
     cwnd_limited_this_round: bool,
     /// equivalent to BBR.cycle_count: The virtual time used by the BBR.max_bw filter window.
-    /// since the BBR.max_bw_filter only needs to track samples from two time slots: the previous
-    /// ProbeBW cycle and the current ProbeBW cycle.
+    /// `max_bw_filter` keeps one slot per cycle, so this only counts advances.
     cycle_count: u64,
     /// equivalent to C.cwnd: The transport sender's congestion window. When transmitting data, the
     /// sending connection ensures that C.inflight does not exceed C.cwnd.
@@ -352,8 +381,10 @@ pub struct Bbr3 {
     probe_rtt_cwnd_gain: f64,
     /// equivalent to BBR.state: The current state of a BBR flow in the BBR state machine. <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-3.3>
     state: BbrState,
-    /// equivalent to BBR.undo_state: The state of a BBR flow in the BBR state machine saved in case a loss episode is later declared spurious. <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-3.3>
-    undo_state: BbrState,
+    /// equivalent to BBR.undo_state: the probing state a loss in the current recovery episode
+    /// exited, to return to if the episode is declared spurious.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-2.15>
+    undo_state: Option<BbrState>,
     /// equivalent to BBR.round_count: Count of packet-timed round trips elapsed so far.
     round_count: u64,
     /// equivalent to BBR.round_start: A boolean that BBR sets to true once per packet-timed round
@@ -437,14 +468,18 @@ pub struct Bbr3 {
     /// (Part of the short-term model.) saved state in case a loss episode is later declared
     /// spurious
     undo_inflight_shortterm: u64,
+    /// Whether the undo snapshot belongs to a recovery episode not yet undone. A spurious event
+    /// uses it once, so a second one, or one for a loss that started no episode, cannot restore
+    /// a model that later congestion has cut.
+    undo_pending: bool,
     /// equivalent to BBR.bw_latest: a 1-round-trip max of delivered bandwidth (RS.delivery_rate).
     bw_latest: f64,
     /// equivalent to BBR.inflight_latest: a 1-round-trip max of delivered volume of data
     /// (RS.delivered).
     inflight_latest: u64,
     /// equivalent to BBR.max_bw_filter: A windowed max filter for RS.delivery_rate samples, for
-    /// estimating BBR.max_bw.
-    max_bw_filter: MaxFilter,
+    /// estimating BBR.max_bw over the current and the previous ProbeBW cycle.
+    max_bw_filter: MaxBwFilter,
     /// equivalent to BBR.extra_acked_interval_start: The start of the time interval for estimating
     /// the excess amount of data acknowledged due to aggregation effects.
     extra_acked_interval_start: Option<Instant>,
@@ -457,6 +492,10 @@ pub struct Bbr3 {
     /// equivalent to BBR.full_bw_reached: A boolean that records whether BBR estimates that it has
     /// ever fully utilized its available bandwidth over the lifetime of the connection.
     full_bw_reached: bool,
+    /// Whether the pacing rate has been re-derived from a measured RTT, as Linux BBR's
+    /// `has_seen_rtt`. The initial rate assumes a 1ms RTT and Startup only raises it, so an
+    /// application-limited flow that never leaves Startup would keep it for its whole life.
+    has_seen_rtt: bool,
     /// equivalent to BBR.full_bw_now: A boolean that records whether BBR estimates that it has
     /// fully utilized its available bandwidth since it most recetly started looking.
     full_bw_now: bool,
@@ -472,19 +511,15 @@ pub struct Bbr3 {
     /// equivalent to BBR.ProbeRTTDuration: A constant specifying the minimum duration for which
     /// ProbeRTT state holds C.inflight to BBR.MinPipeCwnd or fewer packets: 200 ms.
     probe_rtt_duration: Duration,
-    /// equivalent to BBR.ProbeRTTInterval: A constant specifying the minimum time interval between
-    /// ProbeRTT states: 5 secs.
-    probe_rtt_interval: Duration,
-    /// equivalent to BBR.probe_rtt_min_delay: The minimum RTT sample recorded in the last
-    /// ProbeRTTInterval.
-    probe_rtt_min_delay: Duration,
-    /// equivalent to BBR.probe_rtt_min_stamp: The wall clock time at which the current
-    /// BBR.probe_rtt_min_delay sample was obtained.
-    probe_rtt_min_stamp: Option<Instant>,
-    /// equivalent to BBR.probe_rtt_expired: A boolean recording whether the
-    /// BBR.probe_rtt_min_delay has expired and is due for a refresh with an application idle
-    /// period or a transition into ProbeRTT state.
-    probe_rtt_expired: bool,
+    /// equivalent to BBR.MinRTTFilterLen, [`MIN_RTT_FILTER_LEN_SEC`] outside of tests.
+    min_rtt_filter_len: Duration,
+    /// equivalent to BBR.min_rtt_expired: whether BBR.min_rtt is older than BBR.MinRTTFilterLen
+    /// and due for a refresh, through an application idle period or ProbeRTT.
+    min_rtt_expired: bool,
+    /// equivalent to BBR.probe_rtt_cwnd: the ProbeRTT cwnd cap, `0.5 * BDP` from the min RTT that
+    /// was current when it expired.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-2.16.2>
+    probe_rtt_cwnd_cap: u64,
     /// equivalent to C.delivered_time: The wall clock time when C.delivered was last updated. <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-4.1.1.2.1>
     delivered_time: Option<Instant>,
     /// equivalent to C.first_send_time: If packets are in flight, then this holds the send time of
@@ -504,6 +539,15 @@ pub struct Bbr3 {
     packets: [VecDeque<BbrPacket>; 3],
     /// equivalent to RS: Per-ACK Rate Sample State <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-2.2>
     rs: Option<BbrRateSample>,
+    /// equivalent to RS.has_data: true once the ACK being processed has delivered a tracked
+    /// packet, so `rs` describes this ACK and is folded into the model when the ACK ends.
+    rs_has_data: bool,
+    /// The last ACK's own rate sample, if it delivered a tracked packet. A CE event is reported
+    /// after its ACK ends, and `rs` still holds an older ACK's sample when this one had none.
+    ack_rs: Option<BbrRateSample>,
+    /// equivalent to RS.newly_acked, accumulated over the ACK being processed. It is passed to
+    /// the ACK's model steps rather than kept in `rs`, so no later `set_cwnd` counts it again.
+    newly_acked: u64,
     /// equivalent to BBR.rounds_since_bw_probe: rounds since last bw probe state.
     rounds_since_bw_probe: u64,
     /// equivalent to BBR.bw_probe_wait: random wait time before entering probing state again
@@ -511,26 +555,46 @@ pub struct Bbr3 {
     /// equivalent to BBR.bw_probe_up_rounds: number of rounds that have been executed in probe up
     /// state
     bw_probe_up_rounds: u32,
-    /// equivalent to BBR.bw_probe_up_acks: volume of data in bytes that has been acknowledged
-    /// during probe up state
-    bw_probe_up_acks: u64,
-    /// equivalent to BBR.probe_up_cnt: count of the number of times we've grown the cwnd during
-    /// probe up state
-    probe_up_cnt: u64,
+    /// equivalent to BBR.bw_probe_up_acked: bytes acknowledged since `inflight_longterm` last grew
+    bw_probe_up_acked: u64,
+    /// equivalent to BBR.probe_up_acked_per_inc: bytes to acknowledge per SMSS of
+    /// `inflight_longterm` growth during probe up state
+    probe_up_acked_per_inc: u64,
     /// equivalent to BBR.cycle_stamp: timestamp when we start probing down state
     cycle_stamp: Option<Instant>,
-    /// equivalent to BBR.ack_phase: ACK phase during probing states
-    ack_phase: AckPhase,
-    /// equivalent to BBR.bw_probe_samples: <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2>
-    bw_probe_samples: bool,
+    /// equivalent to BBR.is_bw_probe_stopping: the flow has stopped probing bandwidth but is
+    /// still receiving ACK feedback from the probe.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-2.14>
+    is_bw_probe_stopping: bool,
+    /// equivalent to BBR.check_probe_loss: losses are checked as feedback from a bandwidth probe.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-2.14>
+    check_probe_loss: bool,
+    /// equivalent to BBR.prev_probe_too_high: the most recent bandwidth probe saw a loss rate
+    /// above `LOSS_THRESH`, so the next probe stops once inflight reaches `inflight_longterm`.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.6>
+    prev_probe_too_high: bool,
+    /// equivalent to BBR.prev_probe_precautionary: the most recent ProbeBW_UP stopped early on
+    /// reaching the `inflight_longterm` of a previous probe that went too high.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.6>
+    prev_probe_precautionary: bool,
     /// equivalent to BBR.loss_round_delivered: C.delivered during the first loss of the round
     loss_round_delivered: u64,
     /// equivalent to BBR.loss_in_round: flag set to true when loss occurs during the round
     loss_in_round: bool,
+    /// equivalent to Linux BBRv3's `ecn_in_round`: set when CE marks are reported during the
+    /// round, so the short-term model responds to them as it does to loss
+    ce_in_round: bool,
+    /// Packets the peer received with an ECN codepoint since the last round started.
+    ecn_marked_in_round: u64,
+    /// Of `ecn_marked_in_round`, the packets that were CE-marked.
+    ecn_ce_in_round: u64,
+    /// Consecutive rounds in STARTUP whose CE fraction reached [`STARTUP_ECN_THRESH`], as Linux
+    /// BBRv3's `startup_ecn_rounds`.
+    startup_ecn_rounds: u32,
     /// equivalent to BBR.loss_events_in_round: count of discontiguous loss events
-    /// observed in the current round trip, used by the STARTUP high-loss exit
-    /// (BBRStartupFullLossCnt criterion). Reset at each loss-round boundary.
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.1.3>
+    /// observed in the current loss round, used by the STARTUP high-loss exit
+    /// (BBR.StartupFullLossCnt criterion). Reset at each loss-round boundary.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.1.3>
     loss_events_in_round: u64,
     /// `(space, packet number)` of the most recent packet counted into
     /// `loss_events_in_round`, used to collapse a contiguous run of lost packet numbers into
@@ -542,14 +606,21 @@ pub struct Bbr3 {
     /// losses of packets sent at or before it belong to the episode already underway.
     /// <https://datatracker.ietf.org/doc/html/rfc9002#section-7.3.2>
     recovery_start_time: Option<Instant>,
-    /// `round_count` when `recovery_start_time` was last set, used for the "in fast recovery for
-    /// at least one full packet-timed round trip" criterion of the STARTUP high-loss exit
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.1.3>
-    recovery_start_round: u64,
-    /// Whether the connection is currently in fast recovery, the first criterion of the STARTUP
-    /// high-loss exit. Cleared once a packet sent after `recovery_start_time` is acknowledged.
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.1.3>
+    /// Whether the connection is in fast recovery, the draft's InLossRecovery(). Cleared once an
+    /// ACK of a packet sent after `recovery_start_time` has been folded into the model.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.1.3>
     in_recovery: bool,
+    /// Set by an ACK of a packet sent after `recovery_start_time`, which ends the recovery
+    /// episode once the ACK has been processed.
+    ack_ends_recovery: bool,
+    /// Whether the recovery episode is the one persistent congestion started, the analogue of
+    /// TCP's RTO recovery. Like Linux in `CA_Loss`, BBR then treats later losses as part of it
+    /// until it ends, so a lost retransmission cannot save the cut window as the one to restore.
+    rto_recovery: bool,
+    /// Whether BBR has responded to CE marks in the current recovery episode. It limits that
+    /// response to once per episode, and a marked episode's congestion is real, so its losses
+    /// are not undone as spurious.
+    ce_in_recovery: bool,
     /// equivalent to T_reno_bound: round-trip bound for the Reno-coexistence probe timer,
     /// re-picked from [`RENO_ROUNDS_BOUNDS`] each time the probe wait is randomized
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.3.8.2>
@@ -588,7 +659,9 @@ impl Bbr3 {
             Ord::max(MIN_MAX_DATAGRAM_SIZE, current_mtu) as u64,
             MAX_DATAGRAM_SIZE,
         );
-        let initial_cwnd = config.initial_window;
+        // SetCwnd never lets cwnd below MinPipeCwnd, so start there if the configured window is
+        // smaller, as it is with a large initial MTU: otherwise not even the first datagram fits.
+        let initial_cwnd = Ord::max(config.initial_window, 4 * smss);
         let startup_pacing_gain = config.startup_pacing_gain.unwrap_or(STARTUP_PACING_GAIN);
         let default_pacing_gain = config.default_pacing_gain.unwrap_or(DEFAULT_PACING_GAIN);
         let probe_bw_down_pacing_gain = config
@@ -632,7 +705,7 @@ impl Bbr3 {
             probe_rng,
             probe_bw_up_cwnd_gain,
             state: BbrState::Startup,
-            undo_state: BbrState::Startup,
+            undo_state: None,
             round_count: 0,
             round_start: true,
             next_round_delivered: 0,
@@ -651,46 +724,57 @@ impl Bbr3 {
             undo_inflight_longterm: u64::MAX,
             inflight_shortterm: u64::MAX,
             undo_inflight_shortterm: u64::MAX,
+            undo_pending: false,
             bw_latest: 0.0,
             inflight_latest: 0,
-            max_bw_filter: MaxFilter::new(MAX_BW_FILTER_LEN as u64),
+            max_bw_filter: MaxBwFilter::default(),
             extra_acked_interval_start: None,
             extra_acked_delivered: 0,
             extra_acked_filter: MaxFilter::new(EXTRA_ACKED_FILTER_LEN as u64),
             full_bw_reached: false,
+            has_seen_rtt: false,
             full_bw_now: false,
             full_bw: 0.0,
             full_bw_count: 0,
             min_rtt_stamp: None,
             probe_rtt_cwnd_gain,
             probe_rtt_duration: Duration::from_millis(PROBE_RTT_DURATION_MS),
-            probe_rtt_interval: Duration::from_secs(PROBE_RTT_INTERVAL_SEC),
-            // Infinity, as for `min_rtt`: a min filter zero-initialized is never lowered.
-            probe_rtt_min_delay: Duration::from_secs(u64::MAX),
-            probe_rtt_min_stamp: None,
-            probe_rtt_expired: false,
+            min_rtt_filter_len: Duration::from_secs(MIN_RTT_FILTER_LEN_SEC),
+            min_rtt_expired: false,
+            probe_rtt_cwnd_cap: u64::MAX,
             delivered_time: None,
             first_send_time: None,
             app_limited: 0,
             lost: 0,
             rs: None,
+            rs_has_data: false,
+            ack_rs: None,
+            newly_acked: 0,
             packets: Default::default(),
             rounds_since_bw_probe: 0,
             bw_probe_wait: Duration::ZERO,
             bw_probe_up_rounds: 0,
-            bw_probe_up_acks: 0,
-            probe_up_cnt: 0,
+            bw_probe_up_acked: 0,
+            probe_up_acked_per_inc: 0,
             cycle_stamp: None,
-            ack_phase: AckPhase::ProbeStarting,
-            bw_probe_samples: false,
+            is_bw_probe_stopping: false,
+            check_probe_loss: false,
+            prev_probe_too_high: false,
+            prev_probe_precautionary: false,
             loss_events_in_round: 0,
             last_lost_packet: None,
             recovery_start_time: None,
-            recovery_start_round: 0,
             in_recovery: false,
+            ack_ends_recovery: false,
+            rto_recovery: false,
+            ce_in_recovery: false,
             reno_rounds_bound: RENO_ROUNDS_BOUNDS[0],
             loss_round_delivered: 0,
             loss_in_round: false,
+            ce_in_round: false,
+            ecn_marked_in_round: 0,
+            ecn_ce_in_round: 0,
+            startup_ecn_rounds: 0,
             probe_rtt_done_stamp: None,
             probe_rtt_round_done: false,
             prior_cwnd: 0,
@@ -705,14 +789,14 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRUpdateModelAndState <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.2.3>
-    fn update_model_and_state(&mut self, p: BbrPacket, now: Instant) {
+    fn update_model_and_state(&mut self, p: BbrPacket, newly_acked: u64, now: Instant) {
         self.update_latest_delivery_signals();
         self.update_congestion_signals(p);
-        self.update_ack_aggregation(now);
+        self.update_ack_aggregation(newly_acked, now);
         self.check_full_bw_reached();
         self.check_startup_done();
         self.check_drain_done(now);
-        self.update_probe_bw_cycle_phase(now);
+        self.update_probe_bw_cycle_phase(newly_acked, now);
         self.update_min_rtt(now);
         self.check_probe_rtt(now);
         self.advance_latest_delivery_signals();
@@ -744,6 +828,7 @@ impl Bbr3 {
         }
         self.adapt_lower_bounds_from_congestion();
         self.loss_in_round = false;
+        self.ce_in_round = false;
     }
 
     /// equivalent to BBRUpdateMaxBw <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.5>
@@ -753,11 +838,8 @@ impl Bbr3 {
             && rate_sample.delivery_rate > 0.0
             && (rate_sample.delivery_rate >= self.max_bw || !rate_sample.is_app_limited)
         {
-            self.max_bw_filter.update_max(
-                self.cycle_count,
-                math::round(rate_sample.delivery_rate) as u64,
-            );
-
+            self.max_bw_filter
+                .update_max(math::round(rate_sample.delivery_rate) as u64);
             self.max_bw = self.max_bw_filter.get_max() as f64;
         }
     }
@@ -785,7 +867,7 @@ impl Bbr3 {
             | BbrState::ProbeBw(ProbeBwSubstate::Up)
             | BbrState::Startup => {}
             _ => {
-                if self.loss_in_round {
+                if self.loss_in_round || self.ce_in_round {
                     self.init_lower_bounds();
                     self.loss_lower_bounds();
                 }
@@ -816,8 +898,8 @@ impl Bbr3 {
         );
     }
 
-    /// equivalent to BBRUpdateACKAggregation <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.9>
-    fn update_ack_aggregation(&mut self, now: Instant) {
+    /// equivalent to BBRUpdateACKAggregation <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.9>
+    fn update_ack_aggregation(&mut self, newly_acked: u64, now: Instant) {
         let interval;
         if let Some(extra_acked_interval_start) = self.extra_acked_interval_start {
             interval = now - extra_acked_interval_start;
@@ -830,20 +912,23 @@ impl Bbr3 {
             self.extra_acked_interval_start = Some(now);
             expected_delivered = 0;
         }
-        if let Some(rate_sample) = self.rs {
-            self.extra_acked_delivered += rate_sample.newly_acked;
-        }
+        self.extra_acked_delivered += newly_acked;
 
         let mut extra = self
             .extra_acked_delivered
             .saturating_sub(expected_delivered);
         extra = Ord::min(extra, self.cwnd);
-        if self.full_bw_reached {
-            self.extra_acked_filter.update_max(self.round_count, extra);
-            self.extra_acked = self.extra_acked_filter.get_max();
+        // In Startup, just remember 1 round: the same filter with a one-round window, as in
+        // draft-07 and Linux v3, so a smaller excess later in the round does not replace the
+        // round's largest.
+        let filter_len = if self.full_bw_reached {
+            EXTRA_ACKED_FILTER_LEN as u64
         } else {
-            self.extra_acked = extra; // In startup, just remember 1 round
-        }
+            1
+        };
+        self.extra_acked_filter.set_window(filter_len);
+        self.extra_acked_filter.update_max(self.round_count, extra);
+        self.extra_acked = self.extra_acked_filter.get_max();
     }
 
     /// equivalent to BBRCheckFullBWReached <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.1.2-6>
@@ -871,67 +956,84 @@ impl Bbr3 {
     /// equivalent to BBRCheckStartupDone <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.1.1-6>
     fn check_startup_done(&mut self) {
         self.check_startup_high_loss();
+        self.check_startup_high_ce();
         if self.state == BbrState::Startup && self.full_bw_reached {
             self.enter_drain();
         }
     }
 
-    /// equivalent to BBRCheckStartupHighLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.1.3>
-    fn check_startup_high_loss(&mut self) {
-        if self.full_bw_reached {
+    /// Ends STARTUP once enough of the path's packets come back CE-marked, as Linux BBRv3's
+    /// `bbr_check_ecn_too_high_in_startup`.
+    ///
+    /// Each round's CE fraction is checked when the round ends, and STARTUP ends after
+    /// [`STARTUP_FULL_ECN_CNT`] consecutive rounds at or above [`STARTUP_ECN_THRESH`]. A single
+    /// mark from cross traffic at a shared AQM bottleneck therefore cannot end STARTUP, which
+    /// would leave the flow far below the path's rate until its next bandwidth probes.
+    fn check_startup_high_ce(&mut self) {
+        if !self.round_start {
             return;
         }
-
-        // All three criteria of section 5.3.1.3 must hold: at least one full packet-timed round
-        // trip spent in fast recovery, a round-trip loss rate above `LOSS_THRESH`
-        // (`is_inflight_too_high`), and at least `STARTUP_FULL_LOSS_CNT` discontiguous lost
-        // sequence ranges within that round trip.
-        if self.loss_round_start
-            && self.in_recovery_for_a_full_round()
-            && self.loss_events_in_round >= STARTUP_FULL_LOSS_CNT
-            && self.is_inflight_too_high()
-        {
-            let mut new_inflight_hi = self.bdp.max(self.inflight_latest);
-            if let Some(rate_sample) = self.rs
-                && new_inflight_hi < rate_sample.delivered
-            {
-                new_inflight_hi = rate_sample.delivered;
-            }
-            self.inflight_longterm = new_inflight_hi;
+        let marked = core::mem::take(&mut self.ecn_marked_in_round);
+        let ce = core::mem::take(&mut self.ecn_ce_in_round);
+        if self.full_bw_reached || marked == 0 {
+            return;
+        }
+        if ce as f64 >= marked as f64 * STARTUP_ECN_THRESH {
+            self.startup_ecn_rounds += 1;
+        } else {
+            self.startup_ecn_rounds = 0;
+        }
+        if self.startup_ecn_rounds >= STARTUP_FULL_ECN_CNT {
+            // As Linux BBRv3's bbr_handle_queue_too_high_in_startup.
+            self.inflight_longterm = Ord::max(self.get_inflight(1.0), self.inflight_latest);
             self.full_bw_reached = true;
             self.full_bw_now = true;
         }
-
-        if self.loss_round_start {
-            self.loss_events_in_round = 0;
-            self.last_lost_packet = None;
-        }
     }
 
-    /// First criterion of BBRCheckStartupHighLoss: "the connection has been in fast recovery
-    /// for at least one full packet-timed round trip"
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.1.3>
-    fn in_recovery_for_a_full_round(&self) -> bool {
-        self.in_recovery && self.round_count > self.recovery_start_round
+    /// equivalent to BBRCheckStartupHighLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.1.3>
+    ///
+    /// The draft's prose asks for a full round in fast recovery, but its pseudocode, like Linux,
+    /// checks only that the connection is in recovery when the loss round ends. In QUIC that ACK
+    /// usually also ends the recovery period, which is why `in_recovery` stays set until the ACK
+    /// has been folded into the model.
+    fn check_startup_high_loss(&mut self) {
+        if self.full_bw_reached || !self.loss_round_start || !self.in_recovery {
+            return;
+        }
+        if self.loss_events_in_round < STARTUP_FULL_LOSS_CNT || !self.is_inflight_too_high() {
+            return;
+        }
+        self.undo_state = Some(BbrState::Startup);
+        self.full_bw_reached = true;
+        self.full_bw_now = true;
+        self.inflight_longterm = Ord::max(self.bdp, self.inflight_latest);
     }
 
     /// A packet was declared lost: enter fast recovery, unless that packet was sent at or before
     /// the start of the episode already underway and so belongs to it.
     /// <https://datatracker.ietf.org/doc/html/rfc9002#section-7.3.2>
     fn enter_recovery(&mut self, now: Instant, sent: Instant) {
-        if self.recovery_start_time.is_some_and(|start| sent <= start) {
+        if self.recovery_start_time.is_some_and(|start| sent <= start)
+            || (self.rto_recovery && self.in_recovery)
+        {
             return;
         }
+        // Not also per loss round, as draft-06's NoteLoss does: that contradicts its own prose
+        // and Linux's bbr_ssthresh, and would save a model this episode already cut.
+        self.save_state_upon_loss();
         self.recovery_start_time = Some(now);
-        self.recovery_start_round = self.round_count;
         self.in_recovery = true;
+        self.ack_ends_recovery = false;
+        self.ce_in_recovery = false;
     }
 
-    /// Fast recovery ends when a packet sent after it began is acknowledged.
+    /// Fast recovery ends when a packet sent after it began is acknowledged. The episode stays
+    /// open until the ACK has updated the model, so the model sees the recovery the ACK ends.
     /// <https://datatracker.ietf.org/doc/html/rfc9002#section-7.3.2>
     fn check_recovery_done(&mut self, sent: Instant) {
-        if self.recovery_start_time.is_some_and(|start| sent > start) {
-            self.in_recovery = false;
+        if self.in_recovery && self.recovery_start_time.is_some_and(|start| sent > start) {
+            self.ack_ends_recovery = true;
         }
     }
 
@@ -960,11 +1062,13 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRUpdateProbeBWCyclePhase <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-6>
-    fn update_probe_bw_cycle_phase(&mut self, now: Instant) {
+    fn update_probe_bw_cycle_phase(&mut self, newly_acked: u64, now: Instant) {
         if !self.full_bw_reached {
             return;
         }
-        self.adapt_long_term_model();
+        if self.adapt_long_term_model(newly_acked) {
+            return;
+        }
         let state = self.state;
         match state {
             BbrState::ProbeBw(ProbeBwSubstate::Down) => {
@@ -978,32 +1082,42 @@ impl Bbr3 {
             BbrState::ProbeBw(ProbeBwSubstate::Cruise) if self.maybe_enter_probe_bw_refill(now) => {
             }
             BbrState::ProbeBw(ProbeBwSubstate::Refill) if self.round_start => {
-                self.bw_probe_samples = true;
+                self.check_probe_loss = true;
                 self.start_probe_bw_up();
             }
             BbrState::ProbeBw(ProbeBwSubstate::Up) if self.maybe_go_down() => {
+                // No high loss, yet: a loss in the feedback round can still set this.
+                self.prev_probe_too_high = false;
                 self.start_probe_bw_down(now);
             }
             _ => {}
         }
     }
 
-    /// equivalent to BBRAdaptLongTermModel <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
-    fn adapt_long_term_model(&mut self) {
-        if self.ack_phase == AckPhase::ProbeStarting && self.round_start {
-            self.ack_phase = AckPhase::ProbeFeedback;
-        }
-        if self.ack_phase == AckPhase::ProbeStopping
-            && self.round_start
-            && let BbrState::ProbeBw(_) = self.state
-            && let Some(rate_sample) = self.rs
-            && !rate_sample.is_app_limited
-        {
-            self.advance_max_bw_filter();
+    /// equivalent to BBRAdaptLongTermModel <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
+    ///
+    /// The probe's feedback ends once, on the first round after it stops, so later losses are not
+    /// taken as probe feedback and later rounds do not age the max-bw window again.
+    ///
+    /// Returns whether it started a new ProbeBW phase, which ends the cycle-phase update.
+    fn adapt_long_term_model(&mut self, newly_acked: u64) -> bool {
+        if self.is_bw_probe_stopping && self.round_start {
+            self.check_probe_loss = false;
+            self.is_bw_probe_stopping = false;
+            let in_probe_bw = matches!(self.state, BbrState::ProbeBw(_));
+            if in_probe_bw && self.rs.is_some_and(|rs| !rs.is_app_limited) {
+                self.advance_max_bw_filter();
+            }
+            // Precautionary bandwidth probing: acceleration. A probe that stopped early without
+            // excess loss proved its inflight safe, so probe again at once and hold it this time.
+            if in_probe_bw && self.prev_probe_precautionary && !self.prev_probe_too_high {
+                self.start_probe_bw_refill();
+                return true;
+            }
         }
         if !self.is_inflight_too_high() {
             if self.inflight_longterm == u64::MAX {
-                return;
+                return false;
             }
             if let Some(rate_sample) = self.rs
                 && rate_sample.tx_in_flight > self.inflight_longterm
@@ -1011,14 +1125,17 @@ impl Bbr3 {
                 self.inflight_longterm = rate_sample.tx_in_flight;
             }
             if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-                self.probe_inflight_long_term_upward();
+                self.probe_inflight_long_term_upward(newly_acked);
             }
         }
+        false
     }
 
-    /// equivalent to BBRAdvanceMaxBwFilter <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.6>
+    /// equivalent to BBRAdvanceMaxBwFilter <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.6>
     fn advance_max_bw_filter(&mut self) {
         self.cycle_count = self.cycle_count.saturating_add(1);
+        self.max_bw_filter.advance();
+        self.max_bw = self.max_bw_filter.get_max() as f64;
     }
 
     /// equivalent to BBRIsTimeToProbeBW <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.5.3-6>
@@ -1057,12 +1174,13 @@ impl Bbr3 {
         self.rounds_since_bw_probe >= rounds
     }
 
-    /// equivalent to BBRStartProbeBW_REFILL <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-4>
+    /// equivalent to BBRStartProbeBW_REFILL <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     fn start_probe_bw_refill(&mut self) {
         self.reset_short_term_model();
         self.bw_probe_up_rounds = 0;
-        self.bw_probe_up_acks = 0;
-        self.ack_phase = AckPhase::Refilling;
+        self.bw_probe_up_acked = 0;
+        self.prev_probe_precautionary = false;
+        self.is_bw_probe_stopping = false;
         self.start_round();
         self.cwnd_gain = self.default_cwnd_gain;
         self.pacing_gain = self.default_pacing_gain;
@@ -1080,14 +1198,28 @@ impl Bbr3 {
         true
     }
 
-    /// equivalent to BBRInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
+    /// equivalent to BBRInflight(BBR.max_bw, gain), as the draft's IsTimeToCruise uses it
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
+    ///
+    /// Drain and Cruise compare inflight against the BDP at `max_bw`, as Linux's `bbr_check_drain`
+    /// and `bbr_is_time_to_cruise` do, while cwnd follows `bw`. So this leaves `bdp` alone.
     fn get_inflight(&mut self, gain: f64) -> u64 {
-        let inflight_cap = self.bdp_multiple(self.max_bw, gain);
+        let inflight_cap = if self.min_rtt == Duration::from_secs(u64::MAX) {
+            self.initial_cwnd
+        } else {
+            let bdp = math::round(self.max_bw * self.min_rtt.as_secs_f64());
+            (gain * bdp) as u64
+        };
         self.quantization_budget(inflight_cap)
     }
 
-    /// equivalent to BBRIsTimeToGoDown <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-6>
+    /// equivalent to BBRIsTimeToGoDown <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.9>
     fn maybe_go_down(&mut self) -> bool {
+        // Precautionary bandwidth probing: deceleration.
+        if self.prev_probe_too_high && self.inflight >= self.inflight_longterm {
+            self.prev_probe_precautionary = true;
+            return true;
+        }
         if self.is_cwnd_limited && self.cwnd >= self.inflight_longterm {
             self.reset_full_bw();
             if let Some(rate_sample) = self.rs {
@@ -1099,78 +1231,73 @@ impl Bbr3 {
         false
     }
 
-    /// equivalent to BBRProbeInflightLongtermUpward <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
-    fn probe_inflight_long_term_upward(&mut self) {
+    /// equivalent to BBRProbeInflightLongtermUpward <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.3.9-9>
+    ///
+    /// Growing in whole packets lets the cwnd catch up between increments, so PROBE_UP sees the
+    /// cwnd reach `inflight_longterm` and keeps probing while that bound is what limits it. Once
+    /// `probe_up_acked_per_inc` falls to its SMSS floor, each ACK grows the bound before the cwnd
+    /// follows, so late rounds no longer reset the plateau check. The draft and Linux do the same.
+    fn probe_inflight_long_term_upward(&mut self, newly_acked: u64) {
         if !self.is_cwnd_limited || self.cwnd < self.inflight_longterm {
             return;
         }
-        if let Some(rate_sample) = self.rs {
-            self.bw_probe_up_acks += rate_sample.newly_acked;
-        }
-        if self.bw_probe_up_acks >= self.probe_up_cnt && self.probe_up_cnt > 0 {
-            let delta = self.bw_probe_up_acks / self.probe_up_cnt;
-            self.bw_probe_up_acks -= delta * self.probe_up_cnt;
-            self.inflight_longterm += delta;
+        self.bw_probe_up_acked += newly_acked;
+        if self.bw_probe_up_acked >= self.probe_up_acked_per_inc && self.probe_up_acked_per_inc > 0
+        {
+            let delta = self.bw_probe_up_acked / self.probe_up_acked_per_inc;
+            self.bw_probe_up_acked -= delta * self.probe_up_acked_per_inc;
+            self.inflight_longterm += delta * self.smss;
         }
         if self.round_start {
             self.raise_inflight_long_term_slope();
         }
     }
 
-    /// equivalent to BBRUpdateMinRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.4.3>
+    /// equivalent to BBRUpdateMinRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
     ///
-    /// The draft stamps `probe_rtt_min_stamp` at connection init, so the first ProbeRTT falls due
-    /// one `probe_rtt_interval` later. Before the first ack there is no RTT sample to stamp, so an
-    /// unset stamp counts as not yet expired and the first sample starts the interval. Counting it
-    /// as expired instead would dip every connection into ProbeRTT on its very first ack, and so
-    /// into `min_pipe_cwnd`, since `bw` is still 0.
+    /// The draft stamps `min_rtt_stamp` at connection init, so the first ProbeRTT falls due one
+    /// `MinRTTFilterLen` later. Before the first ACK there is no RTT sample to stamp, so an unset
+    /// stamp counts as not yet expired and the first sample starts the window. Counting it as
+    /// expired instead would dip every connection into ProbeRTT on its very first ACK, and so into
+    /// `min_pipe_cwnd`, since `bw` is still 0.
     fn update_min_rtt(&mut self, now: Instant) {
-        self.probe_rtt_expired = match self.probe_rtt_min_stamp {
-            Some(probe_rtt_min_stamp) => {
-                now > probe_rtt_min_stamp
-                    .checked_add(self.probe_rtt_interval)
-                    .unwrap_or(probe_rtt_min_stamp)
-            }
-            None => false,
-        };
+        self.min_rtt_expired = self
+            .min_rtt_stamp
+            .is_some_and(|stamp| now > stamp.checked_add(self.min_rtt_filter_len).unwrap_or(stamp));
+        if self.min_rtt_expired {
+            // Taken before the expired min RTT is replaced, so ProbeRTT drains to half the BDP the
+            // last window measured rather than half of one that a queue may have inflated.
+            self.probe_rtt_cwnd_cap = self.bdp_multiple(self.probe_rtt_cwnd_gain);
+        }
         if let Some(rate_sample) = self.rs
-            && rate_sample.rtt >= Duration::from_secs(0)
-            && (rate_sample.rtt < self.probe_rtt_min_delay || self.probe_rtt_expired)
+            && (rate_sample.rtt < self.min_rtt || self.min_rtt_expired)
         {
-            self.probe_rtt_min_delay = rate_sample.rtt;
-            self.probe_rtt_min_stamp = Some(now);
-        }
-
-        let min_rtt_expired;
-        if let Some(min_rtt_stamp) = self.min_rtt_stamp {
-            min_rtt_expired = now
-                > min_rtt_stamp
-                    .checked_add(Duration::from_secs(MIN_RTT_FILTER_LEN))
-                    .unwrap_or(min_rtt_stamp);
-        } else {
-            min_rtt_expired = true;
-        }
-        if self.probe_rtt_min_delay < self.min_rtt || min_rtt_expired {
-            self.min_rtt = self.probe_rtt_min_delay;
-            self.min_rtt_stamp = self.probe_rtt_min_stamp;
+            self.min_rtt = rate_sample.rtt;
+            self.min_rtt_stamp = Some(now);
         }
     }
 
-    /// equivalent to BBRCheckProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.4.3-4>
+    /// equivalent to BBRCheckProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
     fn check_probe_rtt(&mut self, now: Instant) {
-        match self.state {
-            BbrState::ProbeRtt => {
-                self.handle_probe_rtt(now);
+        if self.state != BbrState::ProbeRtt && self.min_rtt_expired && !self.idle_restart {
+            // A probe cut short here still owes its max-bw window advance, which the draft never
+            // pays: the round ending its feedback finishes inside ProbeRTT, and the round after
+            // exit carries ProbeRTT's app-limited samples. Without this, a flow whose every probe
+            // ProbeRTT interrupts keeps a stale maximum forever.
+            if let BbrState::ProbeBw(substate) = self.state
+                && (substate == ProbeBwSubstate::Up || self.is_bw_probe_stopping)
+                && self.rs.is_some_and(|rs| !rs.is_app_limited)
+            {
+                self.advance_max_bw_filter();
             }
-            _ => {
-                if self.probe_rtt_expired && !self.idle_restart {
-                    self.enter_probe_rtt();
-                    self.save_cwnd();
-                    self.probe_rtt_done_stamp = None;
-                    self.ack_phase = AckPhase::ProbeStopping;
-                    self.start_round();
-                }
-            }
+            self.enter_probe_rtt();
+            self.save_cwnd();
+            self.probe_rtt_done_stamp = None;
+            self.is_bw_probe_stopping = true;
+            self.start_round();
+        }
+        if self.state == BbrState::ProbeRtt {
+            self.handle_probe_rtt(now);
         }
         if let Some(rate_sample) = self.rs
             && rate_sample.delivered > 0
@@ -1181,6 +1308,9 @@ impl Bbr3 {
 
     /// equivalent to BBRHandleProbeRTT <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.4.3-4>
     fn handle_probe_rtt(&mut self, now: Instant) {
+        // Packets sent at the reduced ProbeRTT window do not measure the path's capacity, whether
+        // or not inflight fills that window, so this skips the starvation check's cwnd guard.
+        self.app_limited = Ord::max(self.delivered + self.inflight, 1);
         if self.probe_rtt_done_stamp.is_none() && self.inflight <= self.probe_rtt_cwnd() {
             self.probe_rtt_done_stamp =
                 Some(now.checked_add(self.probe_rtt_duration).unwrap_or(now));
@@ -1203,9 +1333,9 @@ impl Bbr3 {
         self.cwnd_gain = self.probe_rtt_cwnd_gain;
     }
 
-    /// equivalent to BBRSaveCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.4-13>
+    /// equivalent to BBRSaveCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.4>
     fn save_cwnd(&mut self) {
-        if !self.loss_in_round && self.state != BbrState::ProbeRtt {
+        if !self.in_recovery && self.state != BbrState::ProbeRtt {
             self.prior_cwnd = self.cwnd;
         } else {
             self.prior_cwnd = Ord::max(self.prior_cwnd, self.cwnd);
@@ -1219,7 +1349,14 @@ impl Bbr3 {
         {
             self.bw_latest = rate_sample.delivery_rate;
             self.inflight_latest = rate_sample.delivered;
+            self.reset_loss_events();
         }
+    }
+
+    /// Starts counting discontiguous loss events afresh, for a new loss round.
+    fn reset_loss_events(&mut self) {
+        self.loss_events_in_round = 0;
+        self.last_lost_packet = None;
     }
 
     /// equivalent to BBRBoundBWForModel <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.3-8>
@@ -1233,7 +1370,6 @@ impl Bbr3 {
 
     /// equivalent to BBRStartProbeBW_UP <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-4>
     fn start_probe_bw_up(&mut self) {
-        self.ack_phase = AckPhase::ProbeStarting;
         self.start_round();
         self.reset_full_bw();
         if let Some(rate_sample) = self.rs {
@@ -1252,27 +1388,34 @@ impl Bbr3 {
         self.full_bw_now = false;
     }
 
-    /// equivalent to BBRRaiseInflightLongtermSlope <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
+    /// equivalent to BBRRaiseInflightLongtermSlope <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.3.9-9>
     fn raise_inflight_long_term_slope(&mut self) {
-        let growth_this_round = self
-            .smss
+        let growth_this_round = 1u64
             .checked_shl(self.bw_probe_up_rounds)
             .unwrap_or(u64::MAX);
         self.bw_probe_up_rounds =
             Ord::min(self.bw_probe_up_rounds + 1, MAX_LONG_TERM_PROBE_UP_ROUNDS);
-        self.probe_up_cnt = Ord::max(self.cwnd / growth_this_round, 1);
+        self.probe_up_acked_per_inc = Ord::max(self.cwnd / growth_this_round, self.smss);
     }
 
     /// equivalent to BBRHandleRestartFromIdle <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.4.1>
+    ///
+    /// Unlike the draft, which only restarts the ACK aggregation interval here, this also clears
+    /// the bytes delivered in it, as Linux does on `CA_EVENT_TX_START`. Otherwise an
+    /// application-limited flow that restarts on every frame carries each frame's bytes into the
+    /// next interval, reads them as aggregation, and Startup grows cwnd by that without bound.
     fn handle_restart_from_idle(&mut self, now: Instant) {
         if self.inflight == 0 && self.app_limited != 0 {
             self.idle_restart = true;
             self.extra_acked_interval_start = Some(now);
+            self.extra_acked_delivered = 0;
             match self.state {
                 BbrState::ProbeBw(_) => {
                     self.set_pacing_rate_with_gain(1.0);
                 }
-                BbrState::ProbeRtt => {
+                // ProbeRTT's own mark also reads as idle once a late ACK empties a backlogged
+                // window, and the exit conditions the draft checks here include the round.
+                BbrState::ProbeRtt if self.probe_rtt_round_done => {
                     self.check_probe_rtt_done(now);
                 }
                 _ => {}
@@ -1280,12 +1423,13 @@ impl Bbr3 {
         }
     }
 
-    /// equivalent to BBRCheckProbeRTTDone <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.4.3-4>
+    /// equivalent to BBRCheckProbeRTTDone <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
     fn check_probe_rtt_done(&mut self, now: Instant) {
         if let Some(probe_rtt_done_stamp) = self.probe_rtt_done_stamp
             && now > probe_rtt_done_stamp
         {
-            self.probe_rtt_min_stamp = Some(now);
+            // Schedules the next ProbeRTT.
+            self.min_rtt_stamp = Some(now);
             self.restore_cwnd();
             self.exit_probe_rtt(now);
         }
@@ -1322,34 +1466,28 @@ impl Bbr3 {
     }
 
     /// equivalent to BBRUpdateControlParameters <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.2.3>
-    fn update_control_parameters(&mut self) {
+    fn update_control_parameters(&mut self, newly_acked: u64) {
         self.set_pacing_rate();
         self.set_send_quantum();
-        self.set_cwnd();
+        self.set_cwnd(newly_acked);
     }
 
     /// equivalent to BBRSetCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.6>
-    fn set_cwnd(&mut self) {
+    fn set_cwnd(&mut self, newly_acked: u64) {
         self.update_max_inflight();
         if self.full_bw_reached {
-            if let Some(rate_sample) = self.rs {
-                self.cwnd = Ord::min(self.cwnd + rate_sample.newly_acked, self.max_inflight);
-            } else {
-                self.cwnd = Ord::min(self.cwnd, self.max_inflight);
-            }
-        } else if (self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd)
-            && let Some(rate_sample) = self.rs
-        {
-            self.cwnd += rate_sample.newly_acked;
+            self.cwnd = Ord::min(self.cwnd + newly_acked, self.max_inflight);
+        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
+            self.cwnd += newly_acked;
         }
         self.cwnd = Ord::max(self.cwnd, self.min_pipe_cwnd);
         self.bound_cwnd_for_probe_rtt();
         self.bound_cwnd_for_model();
     }
 
-    /// equivalent to BBRUpdateMaxInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
+    /// equivalent to BBRUpdateMaxInflight <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.2>
     fn update_max_inflight(&mut self) {
-        let mut inflight_cap = self.bdp_multiple(self.max_bw, self.cwnd_gain);
+        let mut inflight_cap = self.bdp_multiple(self.cwnd_gain);
         inflight_cap += self.extra_acked;
         self.max_inflight = self.quantization_budget(inflight_cap);
     }
@@ -1390,19 +1528,23 @@ impl Bbr3 {
         }
     }
 
-    /// equivalent to BBRProbeRTTCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.5-1>
+    /// equivalent to BBRProbeRTTCwnd <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.5>
     fn probe_rtt_cwnd(&mut self) -> u64 {
-        let mut probe_rtt_cwnd = self.bdp_multiple(self.bw, self.probe_rtt_cwnd_gain);
-        probe_rtt_cwnd = Ord::max(probe_rtt_cwnd, self.min_pipe_cwnd);
-        probe_rtt_cwnd
+        let probe_rtt_cwnd = self
+            .bdp_multiple(self.probe_rtt_cwnd_gain)
+            .min(self.probe_rtt_cwnd_cap);
+        Ord::max(probe_rtt_cwnd, self.min_pipe_cwnd)
     }
 
-    /// equivalent to BBRBDPMultiple <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.4.2-2>
-    fn bdp_multiple(&mut self, bw: f64, gain: f64) -> u64 {
+    /// equivalent to BBRBDPMultiple <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.2>
+    ///
+    /// Uses `bw`, the minimum of `max_bw` and `bw_shortterm`, so a loss cut to the short-term
+    /// model lowers the cwnd target as well as the pacing rate.
+    fn bdp_multiple(&mut self, gain: f64) -> u64 {
         if self.min_rtt == Duration::from_secs(u64::MAX) {
             return self.initial_cwnd;
         }
-        self.bdp = math::round(bw * self.min_rtt.as_secs_f64()) as u64;
+        self.bdp = math::round(self.bw * self.min_rtt.as_secs_f64()) as u64;
         (gain * self.bdp as f64) as u64
     }
 
@@ -1446,10 +1588,26 @@ impl Bbr3 {
 
     /// equivalent to BBRSetPacingRateWithGain <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.6.2-7>
     fn set_pacing_rate_with_gain(&mut self, gain: f64) {
+        if !self.has_seen_rtt && self.min_rtt != Duration::from_secs(u64::MAX) {
+            self.init_pacing_rate_from_rtt();
+        }
         let rate = gain * self.bw * (100.0 - self.pacing_margin_percent) / 100.0;
         if self.full_bw_reached || rate > self.pacing_rate {
             self.pacing_rate = rate;
         }
+    }
+
+    /// equivalent to BBRInitPacingRate once an RTT is measured, as Linux BBR's
+    /// `bbr_init_pacing_rate_from_rtt`.
+    ///
+    /// BBR's own first RTT sample stands in for SRTT, so the recalibration does not depend on
+    /// when the transport updates its estimator: after the per-packet `on_ack` calls, which
+    /// otherwise see only the configured initial RTT. A zero RTT is floored at 1us, as Linux
+    /// does.
+    fn init_pacing_rate_from_rtt(&mut self) {
+        self.has_seen_rtt = true;
+        let rtt = Ord::max(self.min_rtt, Duration::from_micros(1));
+        self.pacing_rate = self.startup_pacing_gain * self.initial_cwnd as f64 / rtt.as_secs_f64();
     }
 
     /// equivalent to BBRSetSendQuantum <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3>
@@ -1481,25 +1639,26 @@ impl Bbr3 {
         false
     }
 
-    /// equivalent to BBRHandleLostPacket <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-11>
+    /// equivalent to BBRHandleLostPacket <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
     fn process_lost_packet(&mut self, packet_index: usize, space: SpaceKind, now: Instant) {
         let p = self.packets[space as usize][packet_index];
         self.enter_recovery(now, p.send_time);
         self.note_loss(space, p.packet_number);
-        if !self.bw_probe_samples {
+        if !self.check_probe_loss {
             self.packets[space as usize].remove(packet_index);
             return;
         }
-        if let Some(mut rate_sample) = self.rs {
-            rate_sample.tx_in_flight = p.tx_in_flight;
-            rate_sample.lost = self.lost.saturating_sub(p.lost);
-            rate_sample.is_app_limited = p.is_app_limited;
-            self.rs = Some(rate_sample);
-            if self.is_inflight_too_high() {
-                rate_sample.tx_in_flight = self.inflight_at_loss(p.size as u64);
-                self.rs = Some(rate_sample);
-                self.handle_inflight_too_high(now);
-            }
+        let sample = InflightSample {
+            tx_in_flight: p.tx_in_flight,
+            lost: self.lost.saturating_sub(p.lost),
+            is_app_limited: p.is_app_limited,
+        };
+        if sample.is_too_high() {
+            let sample = InflightSample {
+                tx_in_flight: sample.inflight_at_loss(p.size as u64),
+                ..sample
+            };
+            self.handle_inflight_too_high(now, Some(sample));
         }
         self.packets[space as usize].remove(packet_index);
     }
@@ -1512,10 +1671,7 @@ impl Bbr3 {
     /// number is not the successor of the previous one.
     /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.1.3>
     fn note_loss(&mut self, space: SpaceKind, packet_number: u64) {
-        if !self.loss_in_round {
-            self.loss_round_delivered = self.delivered;
-        }
-        self.save_state_upon_loss();
+        self.start_congestion_round();
         self.loss_in_round = true;
         let continues_range = self
             .last_lost_packet
@@ -1526,48 +1682,88 @@ impl Bbr3 {
         self.last_lost_packet = Some((space, packet_number));
     }
 
-    /// equivalent to BBRSaveStateUponLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.11.1>
-    /// Save state in case a loss episode is later declared spurious
+    /// Opens the loss round on its first congestion signal, loss or CE, as draft-06's NoteLoss
+    /// does for loss.
+    fn start_congestion_round(&mut self) {
+        if !self.loss_in_round && !self.ce_in_round {
+            self.loss_round_delivered = self.delivered;
+        }
+    }
+
+    /// Responds to newly reported CE marks as classic ECN: congestion that the bottleneck
+    /// signalled instead of dropping packets.
+    ///
+    /// Draft-06 section 3.7 requires treating CE as congestion without prescribing BBR's
+    /// response. As RFC 9002 reduces its window once per recovery period, this responds once per
+    /// recovery episode: Startup stops as it does on high loss, a bandwidth probe whose feedback
+    /// is arriving stops as it does when loss shows inflight too high, and every other state
+    /// lowers its short-term model at the end of the round, as it does for loss. A mark loses no
+    /// data, so it adds no lost bytes or loss events, and the transport reports only an increased
+    /// CE count, so old marks never repeat the response.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-3.7>
+    fn handle_ce(&mut self, now: Instant, sent: Instant) {
+        self.enter_recovery(now, sent);
+        if core::mem::replace(&mut self.ce_in_recovery, true) {
+            return;
+        }
+        self.start_congestion_round();
+        self.ce_in_round = true;
+        match self.state {
+            // Startup answers the CE fraction over whole rounds instead, in
+            // `check_startup_high_ce`.
+            BbrState::Startup => {}
+            // The marked ACK's sample bounds the probe, since the event's own packet can be an
+            // untracked ACK-only one. The probe's feedback can still be arriving after the ACK
+            // itself ended the probe.
+            _ if self.check_probe_loss => {
+                self.handle_inflight_too_high(now, self.ack_rs.map(InflightSample::from));
+            }
+            _ => {}
+        }
+        self.update_control_parameters(0);
+    }
+
+    /// equivalent to BBRSaveStateUponLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.5.11.1>
+    ///
+    /// Runs once per recovery episode, so later losses in it cannot overwrite the pre-episode
+    /// model with one they already reduced.
     fn save_state_upon_loss(&mut self) {
-        self.undo_state = self.state;
+        // Unlike SaveCwnd, not kept at an earlier episode's larger window: undo restores only
+        // this episode's model. ProbeRTT's cut is temporary, so its saved window is kept.
+        self.prior_cwnd = match self.state {
+            BbrState::ProbeRtt => Ord::max(self.prior_cwnd, self.cwnd),
+            _ => self.cwnd,
+        };
+        self.undo_state = None;
         self.undo_bw_shortterm = self.bw_shortterm;
         self.undo_inflight_shortterm = self.inflight_shortterm;
         self.undo_inflight_longterm = self.inflight_longterm;
+        self.undo_pending = true;
     }
 
-    /// equivalent to IsInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-1>
+    /// equivalent to IsInflightTooHigh for the last ACK's rate sample
     fn is_inflight_too_high(&self) -> bool {
-        if let Some(rate_sample) = self.rs {
-            return rate_sample.lost as f64 > rate_sample.tx_in_flight as f64 * LOSS_THRESH;
-        }
-        false
+        self.rs
+            .is_some_and(|rs| InflightSample::from(rs).is_too_high())
     }
 
-    /// equivalent to BBRInflightAtLoss <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-11>
-    /// We check at what prefix of packet did losses exceed `loss_thresh`
-    fn inflight_at_loss(&mut self, packet_size: u64) -> u64 {
-        let Some(rate_sample) = self.rs else {
-            return 0;
-        };
-        let inflight_prev = rate_sample.tx_in_flight.saturating_sub(packet_size) as f64;
-        let lost_prev = rate_sample.lost.saturating_sub(packet_size) as f64;
-        let lost_prefix = (LOSS_THRESH * inflight_prev - lost_prev) / (1.0 - LOSS_THRESH);
-        (inflight_prev + lost_prefix) as u64
-    }
-
-    /// equivalent to BBRHandleInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.2-1>
-    fn handle_inflight_too_high(&mut self, now: Instant) {
-        self.bw_probe_samples = false;
-        if let Some(rate_sample) = self.rs
-            && !rate_sample.is_app_limited
+    /// equivalent to BBRHandleInflightTooHigh <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
+    ///
+    /// `sample` is the one that showed it, if any.
+    fn handle_inflight_too_high(&mut self, now: Instant, sample: Option<InflightSample>) {
+        self.prev_probe_too_high = true;
+        self.check_probe_loss = false;
+        if let Some(sample) = sample
+            && !sample.is_app_limited
         {
             self.inflight_longterm = Ord::max(
-                rate_sample.tx_in_flight,
+                sample.tx_in_flight,
                 (self.target_inflight() as f64 * BETA) as u64,
             );
         }
 
         if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
+            self.undo_state = Some(self.state);
             self.start_probe_bw_down(now);
         }
     }
@@ -1586,10 +1782,10 @@ impl Bbr3 {
     /// equivalent to BBRStartProbeBW_DOWN <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-4>
     fn start_probe_bw_down(&mut self, now: Instant) {
         self.reset_congestion_signals();
-        self.probe_up_cnt = u64::MAX;
+        self.probe_up_acked_per_inc = u64::MAX;
         self.pick_probe_wait();
         self.cycle_stamp = Some(now);
-        self.ack_phase = AckPhase::ProbeStopping;
+        self.is_bw_probe_stopping = true;
         self.start_round();
         self.pacing_gain = self.probe_bw_down_pacing_gain;
         self.cwnd_gain = self.default_cwnd_gain;
@@ -1599,6 +1795,8 @@ impl Bbr3 {
     /// equivalent to BBRResetCongestionSignals <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.10.3-8>
     fn reset_congestion_signals(&mut self) {
         self.loss_in_round = false;
+        self.ce_in_round = false;
+        self.reset_loss_events();
         self.bw_latest = 0.0;
         self.inflight_latest = 0;
     }
@@ -1641,7 +1839,6 @@ impl Bbr3 {
             size: bytes,
             lost: self.lost,
             acknowledged: false,
-            stale: false,
             round_count: self.round_count,
         });
     }
@@ -1650,10 +1847,25 @@ impl Bbr3 {
         self.cwnd_limited_this_round = true;
     }
 
-    /// UpdateRateSample accumulates `C.delivered` and `C.delivered_time` for every ACKed packet,
-    /// independently of the newest-packet branch that folds the rate sample into the model, so
-    /// neither may be conditional on a rate sample already existing.
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.3>
+    /// equivalent to CheckIfApplicationLimited <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
+    ///
+    /// A full window means the connection is window-limited, not starved, so it marks nothing.
+    fn on_ecn_feedback(&mut self, marked: u64, ce: u64) {
+        self.ecn_marked_in_round += marked;
+        self.ecn_ce_in_round += ce;
+    }
+
+    fn on_app_limited(&mut self, in_flight: u64) {
+        if in_flight >= self.cwnd {
+            return;
+        }
+        self.app_limited = Ord::max(self.delivered + in_flight, 1);
+    }
+
+    /// equivalent to UpdateRateSample <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.3>
+    ///
+    /// Only records this ACK's newest packet; the model waits for [`Self::on_end_acks`], once the
+    /// ACK's delivered bytes, interval, and inflight are all known.
     fn on_ack(
         &mut self,
         now: Instant,
@@ -1662,140 +1874,151 @@ impl Bbr3 {
         packet_number: u64,
         space: SpaceKind,
         _app_limited: bool,
-        rtt: &RttEstimator,
+        _rtt: &RttEstimator,
     ) {
         self.check_recovery_done(sent);
         self.delivered += bytes;
         self.delivered_time = Some(now);
-        if let Some(mut rate_sample) = self.rs {
-            rate_sample.newly_acked += bytes;
-            self.rs = Some(rate_sample);
+        self.newly_acked += bytes;
+        let packets = &mut self.packets[space as usize];
+        let Ok(index) = packets.binary_search_by_key(&packet_number, |p| p.packet_number) else {
+            return;
+        };
+        // C.inflight drops as each packet is acknowledged, so losses the same ACK reveals, which
+        // the transport reports before `on_end_acks`, see the inflight without it.
+        self.inflight = self.inflight.saturating_sub(bytes);
+        packets[index].acknowledged = true;
+        let p = packets[index];
+        // The first packet of each ACK starts its sample even if older than the last ACK's newest,
+        // so a reordered ACK never inherits the previous ACK's labels.
+        if self.rs_has_data && !self.is_newest_packet(sent, space, packet_number) {
+            return;
         }
-        let p_index_result =
-            self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number);
-        let is_newest_packet = self.is_newest_packet(sent, space, packet_number);
-        if let Ok(p_index) = p_index_result
-            && let Some(p) = self.packets[space as usize].get_mut(p_index)
-        {
-            p.acknowledged = true;
-            if let Some(mut rate_sample) = self.rs {
-                rate_sample.rtt = now - p.send_time;
-                if is_newest_packet {
-                    rate_sample.prior_delivered = p.delivered;
-                    rate_sample.is_app_limited = p.is_app_limited;
-                    rate_sample.tx_in_flight = p.tx_in_flight;
-                    rate_sample.lost = self.lost.saturating_sub(p.lost);
-                    rate_sample.send_elapsed = p.send_time - p.first_send_time;
-                    rate_sample.ack_elapsed = self.delivered_time.unwrap_or(now) - p.delivered_time;
-                    rate_sample.last_end_seq = packet_number;
-                    self.first_send_time = Some(p.send_time);
-                    rate_sample.last_packet = *p;
-                    self.rs = Some(rate_sample);
-                    self.update_model_and_state(rate_sample.last_packet, now);
-                    self.update_control_parameters();
-                    // Zero newly_acked after folding so each packet's bytes count once;
-                    // one ACK covers many packets and the model steps run per packet.
-                    if let Some(mut rate_sample) = self.rs {
-                        rate_sample.newly_acked = 0;
-                        self.rs = Some(rate_sample);
-                    }
-                }
-            } else {
-                let rate_sample = BbrRateSample {
-                    rtt: rtt.get(),
-                    interval: Duration::ZERO,
-                    delivery_rate: 0.0,
-                    is_app_limited: p.is_app_limited,
-                    delivered: 0,
-                    prior_delivered: p.delivered,
-                    tx_in_flight: p.tx_in_flight,
-                    send_elapsed: p.send_time - p.first_send_time,
-                    ack_elapsed: self.delivered_time.unwrap_or(now) - p.delivered_time,
-                    newly_acked: bytes,
-                    lost: self.lost.saturating_sub(p.lost),
-                    last_end_seq: packet_number,
-                    last_packet: *p,
-                };
-                self.rs = Some(rate_sample);
-                self.first_send_time = Some(p.send_time);
-                self.update_model_and_state(rate_sample.last_packet, now);
-                self.update_control_parameters();
-                // Drain newly_acked after folding, as in the branch above.
-                if let Some(mut rate_sample) = self.rs {
-                    rate_sample.newly_acked = 0;
-                    self.rs = Some(rate_sample);
-                }
-            }
-        }
+        self.rs_has_data = true;
+        self.first_send_time = Some(p.send_time);
+        self.rs = Some(BbrRateSample {
+            delivery_rate: 0.0,
+            is_app_limited: p.is_app_limited,
+            interval: Duration::ZERO,
+            delivered: 0,
+            prior_delivered: p.delivered,
+            send_elapsed: p.send_time - p.first_send_time,
+            ack_elapsed: now - p.delivered_time,
+            rtt: now - p.send_time,
+            tx_in_flight: p.tx_in_flight,
+            lost: self.lost.saturating_sub(p.lost),
+            last_end_seq: packet_number,
+            last_packet: p,
+        });
     }
 
-    /// equivalent to GenerateRateSample <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
+    /// equivalent to GenerateRateSample, BBRUpdateModelAndState, and BBRUpdateControlParameters
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.2.3>
     fn on_end_acks(
         &mut self,
-        _now: Instant,
+        now: Instant,
         in_flight: u64,
-        app_limited: bool,
+        _app_limited: bool,
         largest_packet_num_acked: Option<u64>,
         _space: SpaceKind,
     ) {
         self.inflight = in_flight;
         if largest_packet_num_acked.is_some() {
+            // GenerateRateSample only ends a limited phase. Starting one is
+            // CheckIfApplicationLimited's job, which `on_app_limited` does on the next empty poll
+            // with the current inflight. The transport's `app_limited` verdict comes from the poll
+            // before this ACK, which may have found the window full.
             if self.app_limited != 0 && self.delivered > self.app_limited {
                 self.app_limited = 0;
-            } else if app_limited {
-                self.app_limited = Ord::max(self.delivered + self.inflight, 1);
             }
+            // Packets are sent in order, so acknowledged and expired ones collect at the front.
+            // Popping only those keeps each ACK's cost to what it resolved, not what is tracked.
             let round_count = self.round_count;
             for packets in self.packets.iter_mut() {
-                packets.retain(|&p| !p.stale);
-                for p in packets.iter_mut() {
-                    if p.acknowledged || round_count - p.round_count > ROUND_COUNT_WINDOW {
-                        p.stale = true;
-                    }
+                while packets.front().is_some_and(|p| {
+                    p.acknowledged || round_count - p.round_count > ROUND_COUNT_WINDOW
+                }) {
+                    packets.pop_front();
                 }
-            }
-            if let Some(mut rate_sample) = self.rs {
-                rate_sample.interval = Ord::max(rate_sample.send_elapsed, rate_sample.ack_elapsed);
-                rate_sample.delivered = self.delivered.saturating_sub(rate_sample.prior_delivered);
-                // ignore this condition on an initially high min rtt as per <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-4.1.2.3-5>
-                if rate_sample.interval < self.min_rtt
-                    && self.min_rtt != Duration::from_secs(u64::MAX)
-                {
-                    return;
-                }
-                if rate_sample.interval != Duration::ZERO {
-                    rate_sample.delivery_rate =
-                        rate_sample.delivered as f64 / rate_sample.interval.as_secs_f64();
-                }
-                self.rs = Some(rate_sample);
-                rate_sample.newly_acked = 0;
-                rate_sample.lost = 0;
-                self.rs = Some(rate_sample);
             }
         }
+        let newly_acked = core::mem::take(&mut self.newly_acked);
+        self.fold_ack_into_model(newly_acked, now);
+        if core::mem::take(&mut self.ack_ends_recovery) {
+            self.in_recovery = false;
+            self.rto_recovery = false;
+            // Leaving loss recovery restores the cwnd it started with. In the draft that happens
+            // before the ACK's SetCwnd, which then bounds the restored window by max_inflight
+            // and the model. Here the ACK's SetCwnd has already run, so run it again without
+            // adding the ACK's bytes a second time.
+            // <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.4>
+            self.restore_cwnd();
+            self.set_cwnd(0);
+        }
+    }
+
+    /// Generates this ACK's rate sample and runs the model and control steps with it once.
+    fn fold_ack_into_model(&mut self, newly_acked: u64, now: Instant) {
+        // An ACK that delivered no tracked packet has no sample, and a finished one is never
+        // folded twice.
+        self.ack_rs = None;
+        if !core::mem::take(&mut self.rs_has_data) {
+            return;
+        }
+        let Some(mut rs) = self.rs else {
+            return;
+        };
+        rs.interval = Ord::max(rs.send_elapsed, rs.ack_elapsed);
+        rs.delivered = self.delivered.saturating_sub(rs.prior_delivered);
+        // RS.lost counts every loss declared since the packet was sent, including the ones this
+        // ACK revealed, which the transport reports before the ACK ends. Linux computes it in
+        // tcp_rate_gen, after the ACK's losses are marked, for the same reason: a sample that
+        // missed them would read as a safe loss rate and raise inflight_longterm back up.
+        rs.lost = self.lost.saturating_sub(rs.last_packet.lost);
+        // An interval shorter than the min RTT is not a reliable rate, so the sample carries no
+        // bandwidth, but it still advances rounds and the state machine as in the draft's
+        // UpdateOnACK. The min RTT includes this ACK's own sample, as the transport's does in the
+        // draft, so an ACK that lowers the RTT still measures a rate.
+        // <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-4.1.2.4>
+        let reliable = rs.interval >= Ord::min(self.min_rtt, rs.rtt);
+        if reliable && rs.interval != Duration::ZERO {
+            rs.delivery_rate = rs.delivered as f64 / rs.interval.as_secs_f64();
+        }
+        self.rs = Some(rs);
+        self.ack_rs = Some(rs);
+        self.update_model_and_state(rs.last_packet, newly_acked, now);
+        self.update_control_parameters(newly_acked);
     }
 
     fn on_congestion_event(
         &mut self,
         now: Instant,
-        _sent: Instant,
+        sent: Instant,
         is_persistent_congestion: bool,
         is_ecn: bool,
-        lost_bytes: u64,
-        largest_lost_pn: u64,
-        space: SpaceKind,
+        _lost_bytes: u64,
+        _largest_lost_pn: u64,
+        _space: SpaceKind,
     ) {
-        // only process ecn here, regular packet loss is detected per packet in on_packet_lost.
+        // Loss is handled per packet in on_packet_lost, so only CE is handled here.
         if is_ecn {
-            self.lost += lost_bytes;
-            let p_index_result = self.packets[space as usize]
-                .binary_search_by_key(&largest_lost_pn, |p| p.packet_number);
-            if let Ok(p_index) = p_index_result {
-                self.process_lost_packet(p_index, space, now);
-            }
+            self.handle_ce(now, sent);
         }
         if is_persistent_congestion {
-            self.cwnd = self.min_pipe_cwnd;
+            // equivalent to OnEnterRTO, QUIC's persistent congestion being the closest analogue.
+            // The losses that showed it already started or continued a recovery episode, which
+            // saved the model for undo, so only the cwnd is saved here. The window allows one
+            // more packet, floored at MinPipeCwnd as SetCwnd floors it on the next ACK.
+            // <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.4>
+            self.save_cwnd();
+            self.cwnd = Ord::max(self.inflight + self.smss, self.min_pipe_cwnd);
+            // TCP's recovery after an RTO lasts until the lost data is repaired. Restart the
+            // episode here, so the ACK that declared persistent congestion, or a later ACK of
+            // data sent before it, does not end recovery and restore the window just cut.
+            self.recovery_start_time = Some(now);
+            self.in_recovery = true;
+            self.ack_ends_recovery = false;
+            self.rto_recovery = true;
         }
     }
 
@@ -1806,18 +2029,33 @@ impl Bbr3 {
         space: SpaceKind,
         now: Instant,
     ) {
-        let lost_bytes_64 = lost_bytes as u64;
-        self.lost += lost_bytes_64;
-        let p_index_result =
-            self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number);
-        if let Ok(p_index) = p_index_result {
-            self.process_lost_packet(p_index, space, now);
-        }
+        // The transport reports every lost packet, but C.lost and C.inflight count only the data
+        // packets reported through `on_packet_sent`, so a lost ACK-only packet changes neither.
+        let Ok(p_index) =
+            self.packets[space as usize].binary_search_by_key(&packet_number, |p| p.packet_number)
+        else {
+            return;
+        };
+        let lost_bytes = u64::from(lost_bytes);
+        self.lost += lost_bytes;
+        // C.inflight excludes lost bytes, and the next ACK may come after the next send.
+        self.inflight = self.inflight.saturating_sub(lost_bytes);
+        self.process_lost_packet(p_index, space, now);
     }
 
-    /// equivalent to BBRHandleSpuriousLossDetection: <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.5.11.2>
+    /// equivalent to BBRHandleSpuriousLossDetection: <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.5.11.2>
+    ///
+    /// CE marks in the episode confirm its congestion, so nothing is undone.
     fn on_spurious_congestion_event(&mut self) {
+        if self.ce_in_recovery || !core::mem::take(&mut self.undo_pending) {
+            return;
+        }
+        self.restore_cwnd();
+        // No ACK processing may follow to re-bound the window, as when the ACK covers only
+        // packets declared lost. ProbeRTT's exit restores the rest.
+        self.bound_cwnd_for_probe_rtt();
         self.loss_in_round = false;
+        self.reset_loss_events();
         self.reset_full_bw();
         self.bw_shortterm = [self.bw_shortterm, self.undo_bw_shortterm]
             .iter()
@@ -1825,12 +2063,22 @@ impl Bbr3 {
             .fold(f64::NAN, f64::max);
         self.inflight_shortterm = Ord::max(self.inflight_shortterm, self.undo_inflight_shortterm);
         self.inflight_longterm = Ord::max(self.inflight_longterm, self.undo_inflight_longterm);
-        if self.state != BbrState::ProbeRtt && self.state != self.undo_state {
-            if self.undo_state == BbrState::Startup {
-                self.enter_startup();
-            } else if self.undo_state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
-                self.start_probe_bw_up();
+        match self.undo_state.take() {
+            Some(BbrState::Startup) if self.state != BbrState::Startup => {
+                // ProbeRTT returns to Startup on exit once full bandwidth is no longer reached.
+                self.full_bw_reached = false;
+                if self.state != BbrState::ProbeRtt {
+                    self.enter_startup();
+                }
             }
+            Some(up @ BbrState::ProbeBw(ProbeBwSubstate::Up))
+                if self.state != up && self.state != BbrState::ProbeRtt =>
+            {
+                // The loss exit stopped the probe reacting to loss; REFILL's round re-arms that
+                // before probing again.
+                self.start_probe_bw_refill();
+            }
+            _ => {}
         }
     }
 
@@ -1841,7 +2089,7 @@ impl Bbr3 {
         );
         self.min_pipe_cwnd = 4 * self.smss;
         self.set_send_quantum();
-        self.set_cwnd();
+        self.set_cwnd(0);
     }
 
     fn on_ack_frequency_update(
@@ -1858,13 +2106,19 @@ impl Bbr3 {
     }
 
     fn metrics(&self) -> ControllerMetrics {
+        // The estimate is BBR.bw, the rate BBR paces and sizes cwnd from: a loss or CE round sets
+        // bw_shortterm below max_bw, and a follower such as an encoder should slow with it.
+        // Recomputed rather than read from `self.bw`, since a spurious-loss undo or a short-term
+        // reset lands between ACKs, before `bound_bw_for_model` folds it in. bw_shortterm is
+        // infinite while unset.
+        // <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.3>
+        let bw = self.max_bw.min(self.bw_shortterm);
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
             pacing_rate: Some(math::round(self.pacing_rate) as u64),
             send_quantum: Some(self.send_quantum),
-            bandwidth_estimate: (self.max_bw > 0.0)
-                .then_some(math::round(self.max_bw * 8.0) as u64),
+            bandwidth_estimate: (bw > 0.0).then_some(math::round(bw * 8.0) as u64),
         }
     }
 
@@ -1881,9 +2135,89 @@ impl Bbr3 {
     }
 }
 
-// TODO(@divma): We need to expand the Controller trait to receive the SpaceKind. The current
-// implementation simply uses SpaceKind::Data, which is wrong for PathId::Zero
 impl Controller for Bbr3 {
+    fn on_packet_space_sent(&mut self, now: Instant, bytes: u16, packet: PacketId) {
+        Self::on_packet_sent(self, now, bytes, packet.number, packet.space);
+    }
+
+    fn on_packet_space_acked(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        packet: PacketId,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        Self::on_ack(
+            self,
+            now,
+            sent,
+            bytes,
+            packet.number,
+            packet.space,
+            app_limited,
+            rtt,
+        );
+    }
+
+    fn on_packet_space_lost(&mut self, lost_bytes: u16, packet: PacketId, now: Instant) {
+        Self::on_packet_lost(self, lost_bytes, packet.number, packet.space, now);
+    }
+
+    /// A lost PMTU probe or a packet of a discarded space leaves flight without counting as
+    /// delivered or lost. Left in the queue, it would hold every packet after it there until it
+    /// expires after `ROUND_COUNT_WINDOW` rounds.
+    fn on_packet_discarded(&mut self, bytes: u16, packet: PacketId) {
+        let packets = &mut self.packets[packet.space as usize];
+        let Ok(index) = packets.binary_search_by_key(&packet.number, |p| p.packet_number) else {
+            return;
+        };
+        if let Some(p) = packets.remove(index)
+            && !p.acknowledged
+        {
+            self.inflight = self.inflight.saturating_sub(u64::from(bytes));
+        }
+    }
+
+    fn on_congestion_event_space(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost: PacketId,
+    ) {
+        Self::on_congestion_event(
+            self,
+            now,
+            sent,
+            is_persistent_congestion,
+            is_ecn,
+            lost_bytes,
+            largest_lost.number,
+            largest_lost.space,
+        );
+    }
+
+    // The pn-only callbacks are deprecated, but a controller wrapping this one may still forward
+    // them. They keep working, with packets numbered in the Data space as before.
+    fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {
+        self.on_packet_space_sent(now, bytes, PacketId::data(pn));
+    }
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.on_packet_space_acked(now, sent, bytes, PacketId::data(pn), app_limited, rtt);
+    }
+
     fn on_congestion_event(
         &mut self,
         now: Instant,
@@ -1893,16 +2227,18 @@ impl Controller for Bbr3 {
         lost_bytes: u64,
         largest_lost_pn: u64,
     ) {
-        Self::on_congestion_event(
-            self,
+        self.on_congestion_event_space(
             now,
             sent,
             is_persistent_congestion,
             is_ecn,
             lost_bytes,
-            largest_lost_pn,
-            SpaceKind::Data,
+            PacketId::data(largest_lost_pn),
         );
+    }
+
+    fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
+        self.on_packet_space_lost(lost_bytes, PacketId::data(pn), now);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -1925,33 +2261,16 @@ impl Controller for Bbr3 {
         Self::into_any(self)
     }
 
-    fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {
-        Self::on_packet_sent(self, now, bytes, pn, SpaceKind::Data);
-    }
-
     fn on_cwnd_limited(&mut self) {
         Self::on_cwnd_limited(self);
     }
 
-    fn on_ack(
-        &mut self,
-        now: Instant,
-        sent: Instant,
-        bytes: u64,
-        pn: u64,
-        app_limited: bool,
-        rtt: &RttEstimator,
-    ) {
-        Self::on_ack(
-            self,
-            now,
-            sent,
-            bytes,
-            pn,
-            SpaceKind::Data,
-            app_limited,
-            rtt,
-        );
+    fn on_app_limited(&mut self, in_flight: u64) {
+        Self::on_app_limited(self, in_flight);
+    }
+
+    fn on_ecn_feedback(&mut self, marked: u64, ce: u64) {
+        Self::on_ecn_feedback(self, marked, ce);
     }
 
     fn on_end_acks(
@@ -1969,10 +2288,6 @@ impl Controller for Bbr3 {
             largest_packet_num_acked,
             SpaceKind::Data,
         );
-    }
-
-    fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
-        Self::on_packet_lost(self, lost_bytes, pn, SpaceKind::Data, now);
     }
 
     fn on_spurious_congestion_event(&mut self) {
@@ -2019,8 +2334,18 @@ impl Bbr3Config {
     /// Default limit on the amount of outstanding data in bytes.
     ///
     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
+    ///
+    /// The controller starts at no less than BBR's minimum of four datagrams of the current MTU, so
+    /// a large initial MTU cannot leave the first datagram blocked.
     pub fn initial_window(&mut self, value: u64) -> &mut Self {
         self.initial_window = value;
+        self
+    }
+
+    /// Seeds the random choice of probe timing, so a test run is reproducible.
+    #[cfg(test)]
+    pub(crate) fn probe_rng_seed(&mut self, seed: [u8; 16]) -> &mut Self {
+        self.probe_rng_seed = Some(seed);
         self
     }
 }
@@ -2059,11 +2384,12 @@ mod test {
     use core::cell::Cell;
     use core::ops::ControlFlow;
 
-    /// PROBE_UP undo snapshot taken before a (possibly spurious) loss:
+    /// PROBE_UP model taken before a (possibly spurious) loss:
     /// (state, bw_shortterm, inflight_shortterm, inflight_longterm).
     type UndoSnapshot = (BbrState, f64, u64, u64);
-    /// A loss episode: (pre-loss undo snapshot, post-loss state, post-loss inflight_longterm).
-    type LossEpisode = (UndoSnapshot, BbrState, u64);
+    /// A loss episode: (undo fields in `UndoSnapshot` order, post-loss state, post-loss
+    /// inflight_longterm).
+    type LossEpisode = ((Option<BbrState>, f64, u64, u64), BbrState, u64);
 
     /// A packet in flight in the link simulator: its packet number and the
     /// simulator-nanosecond timestamps at which it was sent and will be acked.
@@ -2071,12 +2397,15 @@ mod test {
         pn: u64,
         send_ns: u64,
         ack_ns: u64,
+        /// whether the bottleneck marked the packet CE
+        ce: bool,
     }
 
     /// Single-bottleneck FIFO link simulator driving the real BBR
     /// `on_packet_sent`/`on_ack`/`on_end_acks` path against a constant bandwidth
     /// `bw`, constant propagation `rtt_ns`, and an infinite buffer (no loss).
-    /// Packets queue at the bottleneck and are served at `bw`. The sender always
+    /// Packets queue at the bottleneck and are served at `bw`, and are marked CE
+    /// past `ce_above_ns` of queueing delay if set. The sender always
     /// has data, paced at BBR's chosen rate, so it is cwnd-limited (never
     /// application-limited). Shared harness for the constant-link tests
     /// (A.1/A.3/A.5/A.8/A.9/A.10); tests needing loss, app-limiting, a mid-flight
@@ -2097,10 +2426,17 @@ mod test {
         ret_ns: u64,
         // bottleneck serialization time for one MSS-sized packet
         btl_service_ns: u64,
+        /// queueing delay above which the bottleneck marks packets CE, as a classic AQM does;
+        /// `None` never marks
+        ce_above_ns: Option<u64>,
+        /// the longest queueing delay a packet has met at the bottleneck
+        max_queue_ns: u64,
     }
 
     impl Sim {
-        fn new(config: Bbr3Config, mss: u64, bw: f64, rtt_ns: u64) -> Self {
+        fn new(mut config: Bbr3Config, mss: u64, bw: f64, rtt_ns: u64) -> Self {
+            // Reproducible probe timing unless a test picks its own seed.
+            config.probe_rng_seed.get_or_insert([3; 16]);
             Self {
                 bbr: Bbr3::new(Arc::new(config), mss as u16),
                 base: Instant::now(),
@@ -2115,12 +2451,130 @@ mod test {
                 fwd_ns: rtt_ns / 2,
                 ret_ns: rtt_ns / 2,
                 btl_service_ns: math::round(mss as f64 / bw * 1e9) as u64,
+                ce_above_ns: None,
+                max_queue_ns: 0,
             }
         }
 
         /// Convert a simulator-nanosecond offset into an `Instant`.
         fn at(&self, off_ns: u64) -> Instant {
             self.base + Duration::from_nanos(off_ns)
+        }
+
+        /// Send `count` packets at `now_ns` outside the link model, for scripted tests that
+        /// choose each ACK with [`Self::ack`].
+        fn send(&mut self, now_ns: u64, count: u64) {
+            for _ in 0..count {
+                let now = self.at(now_ns);
+                self.bbr
+                    .on_packet_sent(now, self.mss as u16, self.pn, SpaceKind::Data);
+                self.inflight += self.mss;
+                self.flight.push_back(SimPacket {
+                    pn: self.pn,
+                    send_ns: now_ns,
+                    ack_ns: now_ns,
+                    ce: false,
+                });
+                self.pn += 1;
+            }
+        }
+
+        /// Deliver one ACK frame at `now_ns` covering `pns`, as the transport does: one `on_ack`
+        /// per packet, then `on_end_acks` with the post-ACK inflight.
+        fn ack(&mut self, now_ns: u64, pns: impl IntoIterator<Item = u64>, app_limited: bool) {
+            self.ack_with_losses(now_ns, pns, [], app_limited);
+        }
+
+        /// Deliver one ACK frame at `now_ns` covering `pns` that also reveals the loss of `lost`,
+        /// in the transport's order: one `on_ack` per acknowledged packet, then one
+        /// `on_packet_lost` per lost packet, then `on_end_acks` with the inflight after both.
+        fn ack_with_losses(
+            &mut self,
+            now_ns: u64,
+            pns: impl IntoIterator<Item = u64>,
+            lost: impl IntoIterator<Item = u64>,
+            app_limited: bool,
+        ) {
+            let now = self.at(now_ns);
+            for pn in pns {
+                let i = self.flight.iter().position(|p| p.pn == pn).unwrap();
+                let p = self.flight.remove(i).unwrap();
+                self.inflight -= self.mss;
+                let sent = self.at(p.send_ns);
+                self.bbr.on_ack(
+                    now,
+                    sent,
+                    self.mss,
+                    pn,
+                    SpaceKind::Data,
+                    app_limited,
+                    &self.rtt_est,
+                );
+            }
+            for pn in lost {
+                let i = self.flight.iter().position(|p| p.pn == pn).unwrap();
+                self.flight.remove(i);
+                self.inflight -= self.mss;
+                self.bbr
+                    .on_packet_lost(self.mss as u16, pn, SpaceKind::Data, now);
+            }
+            // The transport reports the largest packet ever acked; only its presence matters.
+            self.bbr
+                .on_end_acks(now, self.inflight, app_limited, Some(0), SpaceKind::Data);
+        }
+
+        /// Deliver one ACK frame as [`Self::ack`] does, whose ECN counts report new CE marks. The
+        /// transport then reports a congestion event for the largest acknowledged packet.
+        fn ack_ce(&mut self, now_ns: u64, pns: impl IntoIterator<Item = u64>) {
+            let pns: Vec<u64> = pns.into_iter().collect();
+            let largest = *pns.iter().max().unwrap();
+            let sent_ns = self
+                .flight
+                .iter()
+                .find(|p| p.pn == largest)
+                .unwrap()
+                .send_ns;
+            let marked = pns.len() as u64;
+            self.ack(now_ns, pns, false);
+            self.bbr.on_ecn_feedback(marked, marked);
+            self.bbr.on_congestion_event(
+                self.at(now_ns),
+                self.at(sent_ns),
+                false,
+                true,
+                0,
+                largest,
+                SpaceKind::Data,
+            );
+        }
+
+        /// Send `count` packets at `now_ns` and acknowledge them in one ACK `rtt_ns` later: one
+        /// round when nothing else is in flight.
+        fn round(&mut self, now_ns: u64, count: u64, rtt_ns: u64) {
+            let first = self.pn;
+            self.send(now_ns, count);
+            self.ack(now_ns + rtt_ns, first..self.pn, false);
+        }
+
+        /// [`Self::round`], with the ACK reporting CE marks.
+        fn round_ce(&mut self, now_ns: u64, count: u64, rtt_ns: u64) {
+            let first = self.pn;
+            self.send(now_ns, count);
+            self.ack_ce(now_ns + rtt_ns, first..self.pn);
+        }
+
+        /// Report an empty transmit poll that nothing held back, as the transport does.
+        fn starve(&mut self) {
+            self.bbr.on_app_limited(self.inflight);
+        }
+
+        /// Declare packet `pn` lost at `now_ns`, outside any ACK.
+        fn lose(&mut self, now_ns: u64, pn: u64) {
+            let i = self.flight.iter().position(|p| p.pn == pn).unwrap();
+            self.flight.remove(i);
+            self.inflight -= self.mss;
+            self.bbr
+                .on_packet_lost(self.mss as u16, pn, SpaceKind::Data, self.at(now_ns));
         }
 
         /// Drive the send/ack loop for up to `max_iters` steps. On each step the
@@ -2155,6 +2609,9 @@ mod test {
                     let finish = service_start + self.btl_service_ns;
                     self.btl_free_ns = finish;
                     let ack_ns = finish + self.ret_ns;
+                    let queue_ns = service_start - arrival;
+                    self.max_queue_ns = self.max_queue_ns.max(queue_ns);
+                    let ce = self.ce_above_ns.is_some_and(|limit| queue_ns > limit);
 
                     self.bbr.on_packet_sent(
                         self.base + Duration::from_nanos(send_ns),
@@ -2167,6 +2624,7 @@ mod test {
                         pn: self.pn,
                         send_ns,
                         ack_ns,
+                        ce,
                     });
 
                     // pace the next send at BBR's chosen pacing rate
@@ -2198,6 +2656,19 @@ mod test {
                     );
                     self.bbr
                         .on_end_acks(now_at, self.inflight, false, Some(p.pn), SpaceKind::Data);
+                    // Each ACK covers one packet, so a marked one raises the CE count.
+                    self.bbr.on_ecn_feedback(1, u64::from(p.ce));
+                    if p.ce {
+                        self.bbr.on_congestion_event(
+                            now_at,
+                            send_at,
+                            false,
+                            true,
+                            0,
+                            p.pn,
+                            SpaceKind::Data,
+                        );
+                    }
 
                     if on_ack(&mut self.bbr, self.now_ns, self.inflight, p.pn).is_break() {
                         return;
@@ -2256,11 +2727,8 @@ mod test {
         const MSS: u64 = 1200;
         /// simulated bottleneck bandwidth: 100 Mbit/s in bytes/sec
         const BW: f64 = 12_500_000.0;
-        /// Simulated propagation RTT. Kept large (100ms) so the transient
-        /// ProbeRTT BBR enters on the first ack (its `probe_rtt_min_stamp`
-        /// starts unset, initializing `min_rtt`) spans fewer than
-        /// `MAX_FULL_BW_COUNT` rounds and cannot falsely complete the plateau
-        /// there; the flow bounces back to STARTUP and ramps cleanly.
+        /// Simulated propagation RTT (100ms), long enough that STARTUP finishes
+        /// well before the first `min_rtt_filter_len` expires.
         const RTT_NS: u64 = 100_000_000;
 
         // Drive the production default configuration.
@@ -2860,7 +3328,7 @@ mod test {
     ///     well below cwnd) so every fresh sample is app-limited, and 1-in-`LOSS_PERIOD` packets
     ///     are dropped -> a per-round loss rate (4%) above `BBR.LossThresh` (2%).
     ///
-    /// In PROBE_UP `bw_probe_samples` is true, so each lost packet is fed through
+    /// In PROBE_UP `check_probe_loss` is true, so each lost packet is fed through
     /// `process_lost_packet`; `is_inflight_too_high()` sees the loss exceed
     /// `LOSS_THRESH * tx_in_flight` and calls `handle_inflight_too_high`. Because
     /// the deciding sample is app-limited, the `!is_app_limited` guard in
@@ -3070,8 +3538,8 @@ mod test {
     /// escape never fires either. Both STARTUP -> DRAIN triggers are closed.
     ///
     /// The one state change that still occurs is the scheduled min-RTT refresh:
-    /// with a constant RTT the min-RTT filter expires every `probe_rtt_interval`
-    /// (5s) and `check_probe_rtt` moves STARTUP -> PROBE_RTT. This is orthogonal to
+    /// with a constant RTT the min-RTT filter expires every `min_rtt_filter_len`
+    /// (10 s) and `check_probe_rtt` moves STARTUP -> PROBE_RTT. This is orthogonal to
     /// the app-limited/loss exits A.7 concerns, and because `full_bw_reached` is
     /// still false, `exit_probe_rtt` routes back to STARTUP (`enter_startup`)
     /// rather than on to PROBE_BW. So the flow oscillates STARTUP <-> PROBE_RTT and
@@ -3081,8 +3549,8 @@ mod test {
     /// small fixed window (`APP_WINDOW`, well below cwnd) from the first packet so
     /// every sample is app-limited, and no packet is ever dropped.
     ///
-    /// Runs long enough (`ROUNDS_TO_OBSERVE`, several `probe_rtt_interval`s) to
-    /// cover multiple PROBE_RTT interludes, and asserts that: the flow only ever
+    /// Runs long enough (`ROUNDS_TO_OBSERVE`, more than one `min_rtt_filter_len`) to
+    /// cover a PROBE_RTT interlude, and asserts that: the flow only ever
     /// occupies STARTUP or PROBE_RTT (never DRAIN/PROBE_BW), at least one
     /// PROBE_RTT interlude was exercised and returned to STARTUP, every observed
     /// sample was application-limited, `full_bw_reached`/`full_bw_now` were never
@@ -3104,8 +3572,8 @@ mod test {
         /// (4*MSS).
         const APP_WINDOW: u64 = 20 * MSS;
         /// rounds to observe before declaring "indefinitely". Each round is ~1 RTT
-        /// (100ms), so this spans ~16s (several `probe_rtt_interval`s of 5s) and
-        /// covers multiple STARTUP <-> PROBE_RTT oscillations.
+        /// (100ms), so this spans ~16s, more than one `min_rtt_filter_len` of 10 s,
+        /// and covers a STARTUP <-> PROBE_RTT oscillation.
         const ROUNDS_TO_OBSERVE: u64 = 160;
 
         // bottleneck serialization time for one MSS-sized packet
@@ -3458,7 +3926,7 @@ mod test {
     /// binding cruise threshold.)
     ///
     /// From that state it isolates the elapsed-time exit: it refreshes
-    /// `probe_rtt_min_stamp` so the periodic min-RTT re-probe (PROBE_RTT, cf. A.10)
+    /// `min_rtt_stamp` so the periodic min-RTT re-probe (PROBE_RTT, cf. A.10)
     /// cannot preempt, advances `now` just past `cycle_stamp + bw_probe_wait`, and
     /// drives `update_probe_bw_cycle_phase`. Because that function checks
     /// `BBRIsTimeToProbeBW` (the timer) *before* `BBRIsTimeToCruise`, and `C.inflight`
@@ -3561,12 +4029,12 @@ mod test {
             bbr.reno_rounds_bound
         );
 
-        // Isolate the elapsed-time exit. Refresh probe_rtt_min_stamp so the periodic
+        // Isolate the elapsed-time exit. Refresh min_rtt_stamp so the periodic
         // min-RTT re-probe (PROBE_RTT, cf. A.10) cannot preempt, then advance now just
         // past cycle_stamp + bw_probe_wait (has_elapsed_in_phase is a strict `>`) and
         // drive one cycle-phase step.
-        bbr.probe_rtt_min_stamp = Some(fire_at);
-        bbr.update_probe_bw_cycle_phase(fire_at);
+        bbr.min_rtt_stamp = Some(fire_at);
+        bbr.update_probe_bw_cycle_phase(0, fire_at);
 
         // A single cycle step took PROBE_DOWN straight to PROBE_REFILL, bypassing
         // PROBE_CRUISE, because update_probe_bw_cycle_phase checks BBRIsTimeToProbeBW
@@ -3585,23 +4053,23 @@ mod test {
 
     /// A.10: Entering and exiting PROBE_RTT.
     /// equivalent to BBRCheckProbeRTT / BBRHandleProbeRTT / BBRExitProbeRTT:
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.4.3>
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
     ///
     /// Same infinite-buffer FIFO simulator as A.1/A.8 (constant link rate,
     /// constant propagation delay), driven STARTUP -> DRAIN -> PROBE_BW and then
-    /// left to run for more than `BBR.ProbeRTTInterval` (5 s). This is the
-    /// periodic min-RTT re-probe: once `BBR.probe_rtt_min_delay` has not been
-    /// lowered for a full ProbeRTTInterval, `update_min_rtt` flips
-    /// `BBR.probe_rtt_expired` true and `check_probe_rtt` enters PROBE_RTT.
+    /// left to run for more than `BBR.MinRTTFilterLen` (10 s). This is the
+    /// periodic min-RTT re-probe: once `BBR.min_rtt` has not been
+    /// lowered for a full MinRTTFilterLen, `update_min_rtt` flips
+    /// `BBR.min_rtt_expired` true and `check_probe_rtt` enters PROBE_RTT.
     ///
-    /// Why `probe_rtt_min_delay` stays put for the whole 5 s: with a constant link
+    /// Why `min_rtt` stays put for the whole 10 s: with a constant link
     /// rate and propagation delay, the smallest achievable RTT is the fixed floor
     /// `FWD + service + RET`, hit whenever the bottleneck queue is empty (every
     /// PROBE_DOWN drains to it). `update_min_rtt` only refreshes
-    /// `probe_rtt_min_stamp` on a *strictly* lower sample (`rtt < probe_rtt_min_delay`),
+    /// `min_rtt_stamp` on a *strictly* lower sample (`rtt < min_rtt`),
     /// so repeated floor-equal samples never move the stamp. The first ack stamps the
-    /// floor (~t=100 ms via the `probe_rtt_expired`-on-None branch); nothing beats it
-    /// afterward, so the stamp is frozen and expiry fires ~5 s later, comfortably
+    /// floor (~t=100 ms); nothing beats it afterward, so the stamp is frozen and
+    /// expiry fires ~10 s later, comfortably
     /// after STARTUP/DRAIN have handed off to PROBE_BW with `full_bw_reached` true.
     ///
     /// On entry `check_probe_rtt` calls `enter_probe_rtt` (state -> ProbeRtt,
@@ -3618,7 +4086,7 @@ mod test {
     /// cwnd cap so the sender resumes.
     ///
     /// Asserts that: the flow reached PROBE_BW with `full_bw_reached` true before any
-    /// PROBE_RTT entry; PROBE_RTT was entered only after ProbeRTTInterval (5 s) had
+    /// PROBE_RTT entry; PROBE_RTT was entered only after MinRTTFilterLen (10 s) had
     /// elapsed, with `cwnd_gain == ProbeRTTCwndGain` (0.5); the exit came at least
     /// ProbeRTTDuration (200 ms) *and* one round after `probe_rtt_done_stamp` was
     /// armed; and the flow transitioned back to PROBE_BW (Cruise) with
@@ -3674,12 +4142,8 @@ mod test {
                     reached_probe_bw = true;
                 }
 
-                // Entry edge into PROBE_RTT: the periodic min-RTT re-probe we care
-                // about, i.e. the one after PROBE_BW. (A transient PROBE_RTT also
-                // fires on the very first ack, because probe_rtt_min_stamp starts
-                // unset so probe_rtt_expired is true at t=0; that one happens during
-                // STARTUP, exits straight back to STARTUP via !full_bw_reached, and
-                // is filtered out by the reached_probe_bw guard.)
+                // Entry edge into PROBE_RTT: the periodic min-RTT re-probe after
+                // PROBE_BW.
                 if reached_probe_bw && probe_rtt_entry.is_none() && bbr.state == BbrState::ProbeRtt
                 {
                     probe_rtt_entry = Some((now_ns, bbr.cwnd_gain, bbr.round_count));
@@ -3715,15 +4179,15 @@ mod test {
             "BBR never reached PROBE_BW with full_bw_reached before PROBE_RTT"
         );
 
-        // Entered PROBE_RTT, and only after ProbeRTTInterval (5 s) elapsed with
-        // probe_rtt_min_delay never lowered.
+        // Entered PROBE_RTT, and only after MinRTTFilterLen (10 s) elapsed with
+        // min_rtt never lowered.
         let (entry_ns, entry_cwnd_gain, entry_round) =
             probe_rtt_entry.expect("BBR never entered PROBE_RTT");
         assert!(
-            entry_ns >= PROBE_RTT_INTERVAL_SEC * 1_000_000_000,
-            "PROBE_RTT entered before ProbeRTTInterval elapsed \
+            entry_ns >= MIN_RTT_FILTER_LEN_SEC * 1_000_000_000,
+            "PROBE_RTT entered before MinRTTFilterLen elapsed \
              (entry {entry_ns} ns vs interval {}s)",
-            PROBE_RTT_INTERVAL_SEC
+            MIN_RTT_FILTER_LEN_SEC
         );
         // cwnd_gain was set to ProbeRTTCwndGain (0.5) on entry.
         assert_eq!(
@@ -3784,8 +4248,8 @@ mod test {
     /// propagation delay), driven STARTUP -> DRAIN -> PROBE_BW. Then the
     /// application stops offering data: every in-flight packet is acked with no new
     /// sends, so `C.inflight` drains to 0 and the connection goes idle. Virtual time is
-    /// then advanced past `BBR.ProbeRTTInterval` (5 s) with nothing in flight, long
-    /// enough that the periodic min-RTT re-probe is due (`probe_rtt_expired` becomes
+    /// then advanced past `BBR.MinRTTFilterLen` (10 s) with nothing in flight, long
+    /// enough that the periodic min-RTT re-probe is due (`min_rtt_expired` becomes
     /// true on the next `update_min_rtt`), exactly the condition that drove the PROBE_RTT
     /// entry in A.10.
     ///
@@ -3793,16 +4257,16 @@ mod test {
     /// first packet, `on_packet_sent` calls `handle_restart_from_idle`: because
     /// `C.inflight` was 0 and the connection is application-limited (`C.app_limited != 0`),
     /// it sets `BBR.idle_restart = true`. On the resulting ack, `check_probe_rtt` sees
-    /// `probe_rtt_expired` true but refuses to `enter_probe_rtt` because of the
+    /// `min_rtt_expired` true but refuses to `enter_probe_rtt` because of the
     /// `!idle_restart` guard: an idle period is itself deemed a sufficient drain of the
     /// bottleneck queue, so a formal PROBE_RTT is unnecessary. `idle_restart` is then
-    /// cleared once a delivering ack arrives, and the refreshed `probe_rtt_min_stamp`
+    /// cleared once a delivering ack arrives, and the refreshed `min_rtt_stamp`
     /// keeps expiry from re-firing on the following acks.
     ///
     /// Asserts that: the flow reached PROBE_BW with `full_bw_reached` and then drained to
-    /// idle (`C.inflight == 0`) while still in PROBE_BW; more than ProbeRTTInterval (5 s)
+    /// idle (`C.inflight == 0`) while still in PROBE_BW; more than MinRTTFilterLen (10 s)
     /// elapsed during the idle gap; the first send after idle set `BBR.idle_restart`; and
-    /// although the min-RTT re-probe was due at that point (`probe_rtt_expired` true), the
+    /// although the min-RTT re-probe was due at that point (`min_rtt_expired` true), the
     /// connection never entered PROBE_RTT over the subsequent rounds.
     #[test]
     fn probe_bw_skips_probe_rtt_on_restart_from_idle() {
@@ -3926,14 +4390,14 @@ mod test {
         );
         let idle_start_ns = now_ns;
 
-        // Phase 3: stay idle past BBR.ProbeRTTInterval (5 s), so the periodic min-RTT
+        // Phase 3: stay idle past BBR.MinRTTFilterLen (10 s), so the periodic min-RTT
         // re-probe becomes due. Nothing is in flight, so no BBR callbacks fire; time just
         // advances. With no data to send during the gap, the connection is app-limited.
-        now_ns = idle_start_ns + PROBE_RTT_INTERVAL_SEC * 1_000_000_000 + 2 * RTT_NS;
+        now_ns = idle_start_ns + MIN_RTT_FILTER_LEN_SEC * 1_000_000_000 + 2 * RTT_NS;
         bbr.app_limited = Ord::max(bbr.delivered + bbr.inflight, 1);
         assert!(
-            now_ns - idle_start_ns >= PROBE_RTT_INTERVAL_SEC * 1_000_000_000,
-            "idle gap must exceed ProbeRTTInterval (5 s)"
+            now_ns - idle_start_ns >= MIN_RTT_FILTER_LEN_SEC * 1_000_000_000,
+            "idle gap must exceed MinRTTFilterLen (10 s)"
         );
 
         // Phase 4: the application resumes and sends one packet. handle_restart_from_idle
@@ -3965,9 +4429,9 @@ mod test {
         );
 
         // Phase 5: keep sending/acking. On the resume packet's ack the min-RTT re-probe is
-        // due (probe_rtt_expired true), yet PROBE_RTT must be skipped because idle_restart
+        // due (min_rtt_expired true), yet PROBE_RTT must be skipped because idle_restart
         // is set. Run enough rounds to prove it stays skipped.
-        let mut probe_rtt_expired_at_resume: Option<bool> = None;
+        let mut min_rtt_expired_at_resume: Option<bool> = None;
         let mut entered_probe_rtt = false;
         let mut acks_after_resume: u64 = 0;
         for _ in 0..2_000_000 {
@@ -4013,8 +4477,8 @@ mod test {
 
                 if p.pn == resume_pn {
                     // Snapshot right after the restarting packet's ack: the re-probe was
-                    // due (probe_rtt_expired) so only idle_restart could suppress entry.
-                    probe_rtt_expired_at_resume = Some(bbr.probe_rtt_expired);
+                    // due (min_rtt_expired) so only idle_restart could suppress entry.
+                    min_rtt_expired_at_resume = Some(bbr.min_rtt_expired);
                 }
                 acks_after_resume += 1;
 
@@ -4033,9 +4497,9 @@ mod test {
         // The min-RTT re-probe was due at resume (the same trigger that entered
         // PROBE_RTT in A.10), so idle_restart is the only thing that could suppress entry.
         assert_eq!(
-            probe_rtt_expired_at_resume,
+            min_rtt_expired_at_resume,
             Some(true),
-            "probe_rtt_expired should be true at resume (5 s elapsed), making the \
+            "min_rtt_expired should be true at resume (10 s elapsed), making the \
              PROBE_RTT skip attributable to idle_restart"
         );
         // The connection skipped PROBE_RTT: idleness was a sufficient queue drain.
@@ -4877,18 +5341,19 @@ mod test {
 
     /// A.15: Increasing bandwidth 10x and ensuring full bandwidth is reached.
     /// equivalent to BBRRaiseInflightLongtermSlope / BBRProbeInflightLongtermUpward:
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.3.6-8>
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.3.3.9-9>
     ///
     /// After PROBE_BW is reached at a low link rate, the bottleneck bandwidth jumps 10x. In
     /// PROBE_UP BBR grows `inflight_longterm` with an exponentially increasing per-round step so
     /// it rediscovers a much larger BDP in O(log(BDP)) round trips rather than linearly.
     ///
     /// The step doubling comes from `raise_inflight_long_term_slope`, called once per round-start
-    /// while probing up: `growth_this_round = SMSS << bw_probe_up_rounds` and `bw_probe_up_rounds`
-    /// increments each round, so the unit of growth doubles every round. `probe_up_cnt` (bytes to
-    /// ack per +1 byte of `inflight_longterm`) is set to `cwnd / growth_this_round`, so over one
-    /// round (~cwnd bytes acked) `inflight_longterm` climbs by ~`growth_this_round`, a per-round
-    /// increment that doubles each round.
+    /// while probing up: `growth_this_round = 1 << bw_probe_up_rounds` packets and
+    /// `bw_probe_up_rounds` increments each round, so the unit of growth doubles every round.
+    /// `probe_up_acked_per_inc` (bytes to ack per SMSS of `inflight_longterm`) is set to
+    /// `max(cwnd / growth_this_round, SMSS)`, so over one round (~cwnd bytes acked)
+    /// `inflight_longterm` climbs by ~`growth_this_round` packets, a per-round increment that
+    /// doubles each round.
     ///
     /// The growth path only engages when the flow is genuinely cwnd-limited. That signal is
     /// spec-defined as connection-provided (`C.is_cwnd_limited`), so the harness reports it exactly
@@ -5157,11 +5622,11 @@ mod test {
     ///     resets `bw_shortterm` and re-seeds it from the still-stale-high `max_bw`, so per cycle
     ///     it only steps down ~one `BETA`; the full collapse to the new rate is the filter's job,
     ///     below.)
-    ///  2. The long-term `max_bw` is a max filter over `RS.delivery_rate` keyed on `cycle_count`
-    ///     with a window of `MAX_BW_FILTER_LEN` (2). The stale high sample only expires once
-    ///     `cycle_count` has advanced past the window, i.e. after ~2 PROBE_BW cycles
-    ///     (`advance_max_bw_filter` ticks once per cycle at `ProbeStopping`). Then `get_max()`
-    ///     returns the recent ~low-rate samples and `max_bw` drops to the new 10 Mbit/s limit.
+    ///  2. The long-term `max_bw` is a max filter over `RS.delivery_rate` with one slot for each of
+    ///     the last two PROBE_BW cycles. The stale high sample only expires once the filter has
+    ///     advanced twice (`advance_max_bw_filter` runs once per cycle, when the probe's feedback
+    ///     ends). Then `get_max()` returns the recent ~low-rate samples and `max_bw` drops to the
+    ///     new 10 Mbit/s limit.
     ///
     /// Same bespoke single-bottleneck FIFO loop as A.15 (bandwidth changes mid-flight, which the
     /// shared `Sim` can't express), inverted: start at 100 Mbit/s, then cut to 10 Mbit/s. A finite
@@ -5177,7 +5642,7 @@ mod test {
     ///  - `bw_shortterm` adapts down rapidly after the cut: its post-cut minimum falls at least one
     ///    `BETA` step below `BW_HI`, throttling the flow within the cycle;
     ///  - `max_bw` collapses to the new `BW_LO` (within ~15%) once the filter window expires, and
-    ///    does so within a small number of PROBE_BW cycles (`MAX_BW_FILTER_LEN` + headroom).
+    ///    does so within a small number of PROBE_BW cycles (the filter's two + headroom).
     #[test]
     fn max_bw_adapts_down_after_10x_decrease() {
         /// packet size in bytes
@@ -5321,7 +5786,7 @@ mod test {
                         min_shortterm_after = min_shortterm_after.min(bbr.bw_shortterm);
                     }
                     // max_bw collapses to the new rate once the stale high sample ages out of the
-                    // MAX_BW_FILTER_LEN-wide window (keyed on cycle_count).
+                    // two-cycle window.
                     if adapt_cycles.is_none() && bbr.max_bw <= 1.15 * BW_LO {
                         adapt_cycles = Some(bbr.cycle_count - cut_cycle);
                         break;
@@ -5352,12 +5817,12 @@ mod test {
         );
 
         // max_bw collapsed to the new 10 Mbit/s limit (matching the path delivery rate) once the
-        // filter window expired, and within a small number of PROBE_BW cycles (MAX_BW_FILTER_LEN
-        // is 2; the bound leaves headroom for the cycle in which the cut was recorded).
+        // filter window expired, and within a small number of PROBE_BW cycles (the window is 2;
+        // the bound leaves headroom for the cycle in which the cut was recorded).
         let adapt_cycles = adapt_cycles.expect("max_bw never collapsed to the new BW_LO");
         assert!(
-            adapt_cycles <= (MAX_BW_FILTER_LEN as u64) + 2,
-            "expected max_bw to adapt within ~MAX_BW_FILTER_LEN PROBE_BW cycles, took {adapt_cycles}"
+            adapt_cycles <= 2 + 2,
+            "expected max_bw to adapt within ~2 PROBE_BW cycles, took {adapt_cycles}"
         );
         // The break fired on max_bw <= 1.15*BW_LO, so only the lower bound informs here:
         // confirm the estimate collapsed to (not below) the new rate.
@@ -5612,7 +6077,7 @@ mod test {
     /// Packet reordering (later packets delivered while earlier ones sit apparently missing) makes
     /// the transport's loss detector declare a Fast Recovery that never really happened: the "lost"
     /// packets were only reordered, and arrive (or are DSACK'd) shortly after. BBR guards against
-    /// this by snapshotting the pre-loss model on every declared loss (`note_loss` ->
+    /// this by snapshotting the model when a recovery episode starts (`enter_recovery` ->
     /// `save_state_upon_loss`) and restoring it if the transport later reports the episode
     /// spurious (in QUIC, the original packet's delivery is confirmed by packet number / a
     /// DSACK-equivalent, so the retransmission was spurious). The connection layer signals this
@@ -5626,29 +6091,27 @@ mod test {
     ///     being delivered while these earlier ones look missing. Feed them one at a time until the
     ///     accumulated loss trips `is_inflight_too_high` (> `LOSS_THRESH` of tx_in_flight): that
     ///     runs `handle_inflight_too_high`, which clamps `inflight_longterm` to a finite value and
-    ///     moves PROBE_UP -> PROBE_DOWN. Stop declaring losses the instant the state leaves
-    ///     PROBE_UP, so the last `note_loss` (which runs before the transition inside the same
-    ///     call) saved `undo_state` = PROBE_UP.
+    ///     moves PROBE_UP -> PROBE_DOWN and sets `undo_state` = PROBE_UP. Stop declaring losses the
+    ///     instant the state leaves PROBE_UP.
     ///  3. The transport detects the loss was spurious -> `on_spurious_congestion_event`.
     ///
     /// Asserts:
     ///  - `save_state_upon_loss` captured the pre-loss PROBE_UP model into the undo fields:
-    ///    `undo_state` = PROBE_UP, `undo_bw_shortterm` = +inf, `undo_inflight_shortterm` =
-    ///    u64::MAX, `undo_inflight_longterm` = u64::MAX.
+    ///    `undo_bw_shortterm` = +inf, `undo_inflight_shortterm` = u64::MAX,
+    ///    `undo_inflight_longterm` = u64::MAX, and the loss-induced exit set `undo_state` =
+    ///    PROBE_UP.
     ///  - the spurious Fast Recovery actually moved the flow off PROBE_UP and clamped
     ///    `inflight_longterm` finite.
     ///  - `on_spurious_congestion_event` restored the saved model:
     ///    `bw_shortterm`/`inflight_shortterm` to `max(current, undo)` (their +inf/u64::MAX
-    ///    sentinels) and `inflight_longterm` back to u64::MAX, and seamlessly returned the flow to
-    ///    its previous state, PROBE_UP.
+    ///    sentinels) and `inflight_longterm` back to u64::MAX, and restarted the probe through
+    ///    PROBE_REFILL.
     ///
-    /// Note on the short-term fields: for a spurious episode that restores to PROBE_UP they are
-    /// necessarily at their sentinels. `adapt_lower_bounds_from_congestion` skips PROBE_UP, so no
-    /// loss taken in PROBE_UP moves them; and any loss taken *after* the PROBE_UP -> PROBE_DOWN
-    /// transition would re-run `note_loss` and overwrite `undo_state` to PROBE_DOWN (losing the
-    /// return-to-PROBE_UP). So the meaningful restored quantities here are `inflight_longterm` and
-    /// the state; the short-term fields are verified saved and restored at their reset
-    /// sentinels.
+    /// Note on the short-term fields: for a spurious episode that exited PROBE_UP they are
+    /// necessarily at their sentinels: `adapt_lower_bounds_from_congestion` skips PROBE_UP, so no
+    /// loss taken in PROBE_UP moves them. So the meaningful restored quantities here are
+    /// `inflight_longterm` and the state; the short-term fields are verified saved and restored
+    /// at their reset sentinels.
     #[test]
     fn probe_up_restores_state_on_spurious_loss_detection() {
         /// packet size in bytes
@@ -5762,10 +6225,8 @@ mod test {
                     bbr.on_packet_lost(MSS as u16, p.pn, SpaceKind::Data, at(now_ns));
 
                     // The moment handle_inflight_too_high moved us off PROBE_UP, record the
-                    // episode: the undo snapshot save_state_upon_loss captured
-                    // on this loss, plus the post-loss
-                    // state and inflight_longterm. The last note_loss ran while still in PROBE_UP,
-                    // so undo_state is PROBE_UP.
+                    // episode: the undo snapshot save_state_upon_loss captured when it began,
+                    // plus the post-loss state and inflight_longterm.
                     if bbr.state != BbrState::ProbeBw(ProbeBwSubstate::Up) {
                         episode = Some((
                             (
@@ -5822,8 +6283,8 @@ mod test {
         // save_state_upon_loss captured the pre-loss PROBE_UP model into the undo fields.
         assert_eq!(
             undo_state,
-            BbrState::ProbeBw(ProbeBwSubstate::Up),
-            "save_state_upon_loss should have saved BBR.state = PROBE_UP"
+            Some(BbrState::ProbeBw(ProbeBwSubstate::Up)),
+            "handle_inflight_too_high should have saved BBR.undo_state = PROBE_UP"
         );
         assert_eq!(
             undo_bw_st, pre_bw_st,
@@ -5854,11 +6315,11 @@ mod test {
         // should never have happened) and reports it.
         bbr.on_spurious_congestion_event();
 
-        // on_spurious_congestion_event restored the saved model and returned to PROBE_UP.
+        // on_spurious_congestion_event restored the saved model and restarted the probe.
         assert_eq!(
             bbr.state,
-            BbrState::ProbeBw(ProbeBwSubstate::Up),
-            "on_spurious_congestion_event should seamlessly return the flow to PROBE_UP"
+            BbrState::ProbeBw(ProbeBwSubstate::Refill),
+            "on_spurious_congestion_event should restart the probe through PROBE_REFILL"
         );
         assert_eq!(
             bbr.inflight_longterm,
@@ -5891,12 +6352,12 @@ mod test {
     /// is reported spurious and the model must be rolled back.
     ///
     /// Both recovery kinds reach BBR through the same loss path: the connection layer calls
-    /// `on_packet_lost` per timed-out packet, which runs `process_lost_packet` -> `note_loss` ->
-    /// `save_state_upon_loss`. (bbr3's `on_congestion_event` only acts on ECN, so a non-ECN RTO /
-    /// persistent-congestion batch reaches BBR purely as these per-packet losses; see the trait
-    /// note on `on_congestion_event`.) The RTO character here is the *shape* of the loss: a
-    /// single tail burst with no interleaved deliveries, i.e. a timeout, not a SACK-driven Fast
-    /// Recovery.
+    /// `on_packet_lost` per timed-out packet, which runs `process_lost_packet` ->
+    /// `enter_recovery` -> `save_state_upon_loss` on the first. (bbr3's `on_congestion_event` only
+    /// acts on ECN, so a non-ECN RTO / persistent-congestion batch reaches BBR purely as these
+    /// per-packet losses; see the trait note on `on_congestion_event`.) The RTO character here
+    /// is the *shape* of the loss: a single tail burst with no interleaved deliveries, i.e. a
+    /// timeout, not a SACK-driven Fast Recovery.
     ///
     /// The timeout is introduced while the flow is in PROBE_UP:
     ///  1. Reach PROBE_UP loss-free with a full window outstanding, so the short-term model is at
@@ -5906,27 +6367,26 @@ mod test {
     ///     declaring the packets lost oldest-first in one burst. Feed them until the accumulated
     ///     loss trips `is_inflight_too_high` (> `LOSS_THRESH` of tx_in_flight): that runs
     ///     `handle_inflight_too_high`, which clamps `inflight_longterm` to a finite value and moves
-    ///     PROBE_UP -> PROBE_DOWN. Stop the instant the state leaves PROBE_UP, so the last
-    ///     `note_loss` (which runs before the transition inside the same call) saved `undo_state` =
-    ///     PROBE_UP.
+    ///     PROBE_UP -> PROBE_DOWN, setting `undo_state` = PROBE_UP. Stop the instant the state
+    ///     leaves PROBE_UP.
     ///  3. The delayed acknowledgements arrive; the transport detects the RTO was spurious ->
     ///     `on_spurious_congestion_event`.
     ///
     /// Asserts:
     ///  - `save_state_upon_loss` captured the pre-loss PROBE_UP model into the undo fields:
-    ///    `undo_state` = PROBE_UP, `undo_bw_shortterm` = +inf, `undo_inflight_shortterm` =
-    ///    u64::MAX, `undo_inflight_longterm` = u64::MAX.
+    ///    `undo_bw_shortterm` = +inf, `undo_inflight_shortterm` = u64::MAX,
+    ///    `undo_inflight_longterm` = u64::MAX, and the loss-induced exit set `undo_state` =
+    ///    PROBE_UP.
     ///  - the spurious RTO actually moved the flow off PROBE_UP and clamped `inflight_longterm`
     ///    finite.
     ///  - `on_spurious_congestion_event` restored the saved model:
     ///    `bw_shortterm`/`inflight_shortterm` to `max(current, undo)` (their +inf/u64::MAX
-    ///    sentinels) and `inflight_longterm` back to u64::MAX, and seamlessly returned the flow to
-    ///    its previous state, PROBE_UP.
+    ///    sentinels) and `inflight_longterm` back to u64::MAX, and restarted the probe through
+    ///    PROBE_REFILL.
     ///
-    /// Note on the short-term fields: as in A.18, for a spurious episode that restores to PROBE_UP
+    /// Note on the short-term fields: as in A.18, for a spurious episode that exited PROBE_UP
     /// they are necessarily at their sentinels (`adapt_lower_bounds_from_congestion` skips
-    /// PROBE_UP, and any loss taken *after* the PROBE_UP -> PROBE_DOWN transition would
-    /// overwrite `undo_state`). So the meaningful restored quantities here are
+    /// PROBE_UP). So the meaningful restored quantities here are
     /// `inflight_longterm` and the state; the short-term fields are verified saved and restored
     /// at their reset sentinels.
     #[test]
@@ -6044,10 +6504,8 @@ mod test {
                     bbr.on_packet_lost(MSS as u16, p.pn, SpaceKind::Data, at(now_ns));
 
                     // The moment handle_inflight_too_high moved us off PROBE_UP, record the
-                    // episode: the undo snapshot save_state_upon_loss captured
-                    // on this loss, plus the post-loss
-                    // state and inflight_longterm. The last note_loss ran while still in PROBE_UP,
-                    // so undo_state is PROBE_UP.
+                    // episode: the undo snapshot save_state_upon_loss captured when it began,
+                    // plus the post-loss state and inflight_longterm.
                     if bbr.state != BbrState::ProbeBw(ProbeBwSubstate::Up) {
                         episode = Some((
                             (
@@ -6104,8 +6562,8 @@ mod test {
         // save_state_upon_loss captured the pre-loss PROBE_UP model into the undo fields.
         assert_eq!(
             undo_state,
-            BbrState::ProbeBw(ProbeBwSubstate::Up),
-            "save_state_upon_loss should have saved BBR.state = PROBE_UP"
+            Some(BbrState::ProbeBw(ProbeBwSubstate::Up)),
+            "handle_inflight_too_high should have saved BBR.undo_state = PROBE_UP"
         );
         assert_eq!(
             undo_bw_st, pre_bw_st,
@@ -6136,11 +6594,11 @@ mod test {
         // packets delivered; the RTO recovery should never have happened) and reports it.
         bbr.on_spurious_congestion_event();
 
-        // on_spurious_congestion_event restored the saved model and returned to PROBE_UP.
+        // on_spurious_congestion_event restored the saved model and restarted the probe.
         assert_eq!(
             bbr.state,
-            BbrState::ProbeBw(ProbeBwSubstate::Up),
-            "on_spurious_congestion_event should seamlessly return the flow to PROBE_UP"
+            BbrState::ProbeBw(ProbeBwSubstate::Refill),
+            "on_spurious_congestion_event should restart the probe through PROBE_REFILL"
         );
         assert_eq!(
             bbr.inflight_longterm,
@@ -6161,7 +6619,7 @@ mod test {
 
     /// A.20: Entering and exiting PROBE_RTT during STARTUP.
     /// equivalent to BBRCheckProbeRTT / BBRHandleProbeRTT / BBRExitProbeRTT:
-    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-05.html#section-5.3.4.3>
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.3>
     ///
     /// A.10 covers the PROBE_RTT interlude that fires *after* PROBE_BW, where
     /// `full_bw_reached` is true and `exit_probe_rtt` therefore routes on to
@@ -6178,16 +6636,12 @@ mod test {
     /// every sample is application-limited and `check_full_bw_reached` bails on its
     /// `is_app_limited` guard, `full_bw_reached` never arms and STARTUP persists.
     /// With a constant RTT the min-RTT floor never drops, so `update_min_rtt`
-    /// freezes `probe_rtt_min_stamp` and flips `BBR.probe_rtt_expired` true one
-    /// `BBR.ProbeRTTInterval` (5 s) after it was last stamped; `check_probe_rtt`
+    /// freezes `min_rtt_stamp` and flips `BBR.min_rtt_expired` true one
+    /// `BBR.MinRTTFilterLen` (10 s) after it was last stamped; `check_probe_rtt`
     /// then enters PROBE_RTT, all while `full_bw_reached` is still false.
     ///
-    /// A transient PROBE_RTT also fires on the very first ack (`probe_rtt_min_stamp`
-    /// starts unset, so `probe_rtt_expired` is true at t~0); its exit re-stamps
-    /// `probe_rtt_min_stamp`, so the *next* expiry (the one this test targets)
-    /// lands a full ProbeRTTInterval later, ~5 s into the still-running STARTUP.
-    /// The t~0 transient is filtered out by requiring the entry at
-    /// >= ProbeRTTInterval.
+    /// The first ack stamps `min_rtt_stamp`, so the expiry lands a full
+    /// MinRTTFilterLen later, ~10 s into the still-running STARTUP.
     ///
     /// On entry `check_probe_rtt` runs `enter_probe_rtt` (state -> ProbeRtt,
     /// `cwnd_gain` -> ProbeRTTCwndGain 0.5) and clears `probe_rtt_done_stamp`;
@@ -6202,7 +6656,7 @@ mod test {
     ///
     /// Asserts that: the flow only ever occupied STARTUP or PROBE_RTT (never
     /// advanced to DRAIN/PROBE_BW) and `full_bw_reached` was never set; the targeted
-    /// PROBE_RTT was entered only after ProbeRTTInterval (5 s) had elapsed, with
+    /// PROBE_RTT was entered only after MinRTTFilterLen (10 s) had elapsed, with
     /// `cwnd_gain == ProbeRTTCwndGain` (0.5) and `full_bw_reached` still false;
     /// `probe_rtt_done_stamp` armed once inflight drained below the cap; the
     /// interlude held for at least ProbeRTTDuration (200 ms) *and* one round after
@@ -6223,7 +6677,7 @@ mod test {
         /// keeping `full_bw_reached` false and STARTUP alive (cf. A.7). Comfortably
         /// above `min_pipe_cwnd` (4*MSS).
         const APP_WINDOW: u64 = 20 * MSS;
-        /// round cap (~1 RTT each, so ~12 s): more than one ProbeRTTInterval (5 s)
+        /// round cap (~1 RTT each, so ~12 s): more than one MinRTTFilterLen (10 s)
         /// plus a ProbeRTTDuration (200 ms), enough to capture the interval-expiry
         /// interlude and its exit if the loop does not break earlier.
         const ROUNDS_CAP: u64 = 120;
@@ -6253,9 +6707,8 @@ mod test {
         let mut inflight: u64 = 0;
         let mut pn: u64 = 0;
 
-        // Captured on the targeted PROBE_RTT entry edge (first entry at or after
-        // ProbeRTTInterval, i.e. the genuine interval-expiry interlude, not the t~0
-        // transient): (now_ns, cwnd_gain, full_bw_reached).
+        // Captured on the PROBE_RTT entry edge, which must come at or after
+        // MinRTTFilterLen: (now_ns, cwnd_gain, full_bw_reached).
         let mut entry: Option<(u64, f64, bool)> = None;
         // Captured when probe_rtt_done_stamp is first armed inside that interlude
         // (C.inflight has drained below the ProbeRTT cwnd cap): (now_ns, round).
@@ -6331,9 +6784,9 @@ mod test {
                         }
                     }
                     BbrState::ProbeRtt => {
-                        // Target only the interval-expiry interlude (>= ProbeRTTInterval),
-                        // skipping the t~0 unset-stamp transient.
-                        if entry.is_none() && now_ns >= PROBE_RTT_INTERVAL_SEC * 1_000_000_000 {
+                        // An entry before MinRTTFilterLen leaves `entry` unset and fails
+                        // the test below.
+                        if entry.is_none() && now_ns >= MIN_RTT_FILTER_LEN_SEC * 1_000_000_000 {
                             entry = Some((now_ns, bbr.cwnd_gain, bbr.full_bw_reached));
                         }
                         // The moment probe_rtt_done_stamp is armed inside that interlude:
@@ -6378,8 +6831,8 @@ mod test {
             "full_bw_reached must never be set on application-limited samples"
         );
 
-        // Entered PROBE_RTT only after ProbeRTTInterval (5 s), still in STARTUP. `entry`
-        // is only set inside the `>= ProbeRTTInterval` guard above, so a successful
+        // Entered PROBE_RTT only after MinRTTFilterLen (10 s), still in STARTUP. `entry`
+        // is only set inside the `>= MinRTTFilterLen` guard above, so a successful
         // `expect` already pins the interval-expiry timing.
         let (entry_ns, entry_cwnd_gain, entry_full_bw) =
             entry.expect("BBR never entered the interval-expiry PROBE_RTT during STARTUP");
@@ -6586,26 +7039,35 @@ mod test {
                     // here is exactly the pre-reduction value.
                     let before = bbr.inflight_longterm;
                     let was_up = bbr.state == BbrState::ProbeBw(ProbeBwSubstate::Up);
+                    // The loss is judged on the lost packet's own snapshot.
+                    let lost_sample = bbr.packets[SpaceKind::Data as usize]
+                        .iter()
+                        .find(|q| q.packet_number == p.pn)
+                        .map(|q| InflightSample {
+                            tx_in_flight: q.tx_in_flight,
+                            lost: bbr.lost + MSS - q.lost,
+                            is_app_limited: q.is_app_limited,
+                        })
+                        .expect("lost packet is tracked");
                     bbr.on_packet_lost(MSS as u16, p.pn, SpaceKind::Data, at(now_ns));
                     if was_up && bbr.state != BbrState::ProbeBw(ProbeBwSubstate::Up) {
                         if established.is_none() {
                             // Episode 1: the first loss clamped inflight_longterm finite.
                             established = Some(bbr.inflight_longterm);
                         } else {
-                            // Episode 2: the deciding loss scaled the established value down. Read
-                            // the formula inputs (tx_in_flight was set
-                            // to inflight_at_loss, target_inflight
-                            // = min(bdp, cwnd)) live: set_cwnd does not run inside the loss path,
-                            // so bdp/cwnd match what
+                            // Episode 2: the deciding loss scaled the established value down. The
+                            // formula's tx_in_flight is the lost packet's inflight_at_loss, and
+                            // target_inflight = min(bdp, cwnd) is read live: set_cwnd does not run
+                            // inside the loss path, so bdp and cwnd match what
                             // handle_inflight_too_high used.
-                            let txif = bbr.rs.map(|rs| rs.tx_in_flight).unwrap();
+                            let txif = lost_sample.inflight_at_loss(MSS);
                             let target = Ord::min(bbr.bdp, bbr.cwnd);
                             ep2 = Some((
                                 before,
                                 bbr.inflight_longterm,
                                 txif,
                                 target,
-                                bbr.rs.is_some_and(|rs| rs.is_app_limited),
+                                lost_sample.is_app_limited,
                                 bbr.full_bw_now,
                                 bbr.state,
                             ));
@@ -6853,10 +7315,9 @@ mod test {
                 inflight -= MSS;
                 rtt_est.update(Duration::ZERO, Duration::from_nanos(now_ns - p.send_ns));
 
-                // update_max_bw runs inside on_ack, on the sample already pending from
-                // the previous on_end_acks. Snapshot max_bw and state around on_ack, and
-                // read that sample (bbr.rs) between on_ack and on_end_acks: that is
-                // exactly what update_max_bw's guard consumed.
+                // update_max_bw runs inside on_end_acks, on the sample this ACK completed.
+                // Snapshot max_bw and state around the ACK and read that sample (bbr.rs)
+                // after it: that is exactly what update_max_bw's guard consumed.
                 let state_before = bbr.state;
                 let max_bw_before = bbr.max_bw;
                 bbr.on_ack(
@@ -6868,9 +7329,6 @@ mod test {
                     app_limited_phase,
                     &rtt_est,
                 );
-                let max_bw_after = bbr.max_bw;
-                let state_after = bbr.state;
-                let sample = bbr.rs;
                 bbr.on_end_acks(
                     at(now_ns),
                     inflight,
@@ -6878,6 +7336,9 @@ mod test {
                     Some(p.pn),
                     SpaceKind::Data,
                 );
+                let max_bw_after = bbr.max_bw;
+                let state_after = bbr.state;
+                let sample = bbr.rs;
 
                 // Flip to the application-limited phase the moment PROBE_BW is entered,
                 // so the pipe drains to APP_WINDOW during PROBE_DOWN and the first
@@ -6996,5 +7457,1770 @@ mod test {
             "max_bw after subsequent probing ({max_bw_final}) should still be within 10% of the \
              simulated {BW} (rel err {final_err})"
         );
+    }
+
+    /// One millisecond in simulator nanoseconds, for the scripted ACK sampling tests.
+    const MS: u64 = 1_000_000;
+
+    /// A scripted `Sim` with 1200-byte packets; the link parameters are unused.
+    fn scripted() -> Sim {
+        Sim::new(Bbr3Config::default(), 1200, 1e6, 10 * MS)
+    }
+
+    /// The first ACK's sample reaches the model: 1200 bytes in 10ms is 120 KB/s.
+    #[test]
+    fn first_ack_sample_reaches_max_bw() {
+        let mut sim = scripted();
+        sim.send(0, 1);
+        sim.ack(10 * MS, [0], false);
+        assert_eq!(sim.bbr.max_bw, 120_000.0);
+    }
+
+    /// An application-limited sample keeps its label when the next ACK carries a non-limited
+    /// burst, so it cannot replace an aged maximum; the burst's own rate does.
+    #[test]
+    fn app_limited_sample_keeps_its_label() {
+        let mut sim = scripted();
+        // A 10 MB/s maximum whose filter window has passed: the next admitted sample replaces it.
+        sim.bbr.max_bw = 10_000_000.0;
+        // The application ran dry before packet 0.
+        sim.bbr.app_limited = 1;
+
+        sim.send(0, 1);
+        sim.ack(10 * MS, [0], false);
+        let rs = sim.bbr.rs.unwrap();
+        assert!(rs.is_app_limited);
+        assert_eq!(math::round(rs.delivery_rate), 120_000.0);
+        assert_eq!(sim.bbr.max_bw, 10_000_000.0);
+
+        sim.send(10 * MS, 10);
+        sim.ack(20 * MS, 1..=10, false);
+        assert!(!sim.bbr.rs.unwrap().is_app_limited);
+        assert_eq!(sim.bbr.max_bw, 1_200_000.0);
+    }
+
+    /// A batched ACK updates the model once, after inflight drops: DRAIN ends on the ACK that
+    /// empties the pipe.
+    #[test]
+    fn batched_ack_sees_post_ack_inflight() {
+        let mut sim = scripted();
+        sim.send(0, 1);
+        sim.ack(10 * MS, [0], false);
+        sim.bbr.enter_drain();
+
+        // 60 KB in flight, far above one BDP plus the quantization budget.
+        sim.send(10 * MS, 50);
+        sim.ack(20 * MS, 1..=50, false);
+        assert_eq!(sim.bbr.inflight, 0);
+        assert!(matches!(sim.bbr.state, BbrState::ProbeBw(_)));
+    }
+
+    /// A late ACK for an older packet samples that packet, not the previous ACK's.
+    #[test]
+    fn reordered_ack_samples_its_own_packet() {
+        let mut sim = scripted();
+        sim.send(0, 1);
+        sim.send(MS, 1);
+        sim.ack(10 * MS, [1], false);
+        assert_eq!(sim.bbr.max_bw, 120_000.0);
+
+        // Packet 0 delivered 2400 bytes since it was sent, 12ms ago.
+        sim.ack(12 * MS, [0], false);
+        assert_eq!(sim.bbr.rs.unwrap().last_packet.packet_number, 0);
+        assert_eq!(sim.bbr.max_bw, 200_000.0);
+    }
+
+    /// An interval shorter than the previous min RTT counts when this ACK lowers the RTT, and a
+    /// zero interval carries no bandwidth rather than the previous sample's.
+    #[test]
+    fn short_intervals() {
+        let mut sim = scripted();
+        sim.send(0, 1);
+        sim.ack(10 * MS, [0], false);
+        assert_eq!(sim.bbr.min_rtt, Duration::from_millis(10));
+
+        sim.send(10 * MS, 1);
+        sim.ack(15 * MS, [1], false);
+        assert_eq!(sim.bbr.max_bw, 240_000.0);
+
+        sim.send(15 * MS, 1);
+        sim.ack(15 * MS, [2], false);
+        let rs = sim.bbr.rs.unwrap();
+        assert_eq!(rs.last_packet.packet_number, 2);
+        assert_eq!(rs.delivery_rate, 0.0);
+        assert_eq!(sim.bbr.max_bw, 240_000.0);
+    }
+
+    /// Neither a loss nor an ACK that delivers no tracked packet folds the last sample again.
+    #[test]
+    fn loss_only_event_reuses_no_sample() {
+        let mut sim = scripted();
+        sim.send(0, 3);
+        sim.ack(10 * MS, [0], false);
+        let round_count = sim.bbr.round_count;
+
+        sim.lose(12 * MS, 1);
+        // BBR stops tracking a packet left unacked for more than `ROUND_COUNT_WINDOW` rounds. A
+        // re-fold would pair its bytes with packet 0's interval and double the rate.
+        sim.bbr.packets[SpaceKind::Data as usize].retain(|p| p.packet_number != 2);
+        sim.ack(15 * MS, [2], false);
+        assert_eq!(sim.bbr.round_count, round_count);
+        assert_eq!(sim.bbr.max_bw, 120_000.0);
+    }
+
+    /// An MTU change between ACKs does not grow cwnd by the last ACK's bytes again.
+    #[test]
+    fn mtu_update_reuses_no_acked_bytes() {
+        let mut sim = scripted();
+        sim.send(0, 10);
+        sim.ack(10 * MS, 0..10, false);
+        let cwnd = sim.bbr.cwnd;
+
+        sim.bbr.on_mtu_update(1200);
+        assert_eq!(sim.bbr.cwnd, cwnd);
+    }
+
+    /// After an idle period, the first ACK measures the resumed burst, not the pre-idle sample.
+    #[test]
+    fn idle_restart_samples_the_resumed_burst() {
+        let mut sim = scripted();
+        sim.send(0, 1);
+        sim.ack(10 * MS, [0], true);
+        assert_eq!(sim.bbr.max_bw, 120_000.0);
+        // The poll after the ACK finds nothing to send.
+        sim.starve();
+
+        sim.send(1000 * MS, 10);
+        assert!(sim.bbr.idle_restart);
+        sim.ack(1010 * MS, 1..=10, false);
+        let rs = sim.bbr.rs.unwrap();
+        assert!(rs.is_app_limited);
+        assert_eq!(sim.bbr.max_bw, 1_200_000.0);
+    }
+
+    /// Each restart from idle starts a new ACK aggregation epoch.
+    ///
+    /// An application-limited flow restarts from idle on every frame. If only the epoch's start
+    /// time resets, its delivered bytes keep adding up across frames, every ACK looks like
+    /// aggregation of all of them, and Startup grows cwnd by the extra ACKed volume without
+    /// bound. Linux zeroes `ack_epoch_acked` with the start time on `CA_EVENT_TX_START`.
+    #[test]
+    fn idle_restart_starts_a_new_aggregation_epoch() {
+        let mut sim = scripted();
+        for frame in 0..100 {
+            let sent_ns = frame * 100 * MS;
+            let first = sim.pn;
+            sim.send(sent_ns, 2);
+            sim.starve();
+            sim.ack(sent_ns + 40 * MS, first..first + 2, true);
+            sim.starve();
+            // A control packet between frames, such as an ACK_FREQUENCY or MAX_DATA update.
+            sim.send(sent_ns + 70 * MS, 1);
+            sim.starve();
+            sim.ack(sent_ns + 90 * MS, [first + 2], true);
+            sim.starve();
+            assert!(
+                sim.bbr.extra_acked <= 2 * 1200,
+                "frame {frame}: {} bytes of aggregation from 2-packet frames",
+                sim.bbr.extra_acked
+            );
+        }
+        assert!(
+            sim.bbr.cwnd <= 4 * sim.bbr.initial_cwnd,
+            "cwnd grew to {}",
+            sim.bbr.cwnd
+        );
+    }
+
+    /// In Startup the ACK-aggregation estimate is the largest excess of the last round, not of
+    /// the latest ACK: a quiet ACK later in the round must not shrink the cwnd headroom an
+    /// aggregated one measured.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.9>
+    #[test]
+    fn startup_keeps_the_rounds_largest_aggregation() {
+        let mut sim = scripted();
+        // 1.2 MB/s over a 10ms RTT.
+        sim.round(0, 10, 10 * MS);
+        let first = sim.pn;
+        sim.send(10 * MS, 40);
+        // Twice the expected volume arrives in one ACK, which starts the next round.
+        sim.ack(20 * MS, first..first + 20, false);
+        let round = sim.bbr.round_count;
+        let aggregated = sim.bbr.extra_acked;
+        assert!(aggregated > 10 * 1200, "extra_acked {aggregated}");
+        // A late ACK of the same flight resets the aggregation epoch in the same round.
+        sim.ack(50 * MS, [first + 20], false);
+        assert_eq!(sim.bbr.round_count, round);
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+        assert_eq!(sim.bbr.extra_acked, aggregated);
+
+        // The estimate covers one round, so two rounds of ACKs at the expected rate age it out.
+        for i in 0..2 {
+            sim.round(60 * MS + i * 20 * MS, 10, 10 * MS);
+        }
+        assert!(sim.bbr.round_count >= round + 2);
+        assert!(sim.bbr.extra_acked < aggregated);
+    }
+
+    /// An application sending one packet per burst, idle in between. The transport polls after
+    /// every send and every ACK, both polls come up empty, and each ACK carries that verdict. The
+    /// ACK that ends a limited phase clears the marker instead of renewing it, and with nothing
+    /// in flight no ACK follows before the next burst, so only the post-ACK poll can mark it.
+    #[test]
+    fn every_resumed_burst_is_app_limited() {
+        let mut sim = scripted();
+        for pn in 0..6 {
+            let sent_ns = pn * 30 * MS;
+            sim.send(sent_ns, 1);
+            // Only the first packet precedes any starvation.
+            assert_eq!(sim.bbr.idle_restart, pn > 0, "packet {pn}");
+            sim.starve();
+            sim.ack(sent_ns + 10 * MS, [pn], true);
+            assert_eq!(sim.bbr.rs.unwrap().is_app_limited, pn > 0, "packet {pn}");
+            sim.starve();
+        }
+    }
+
+    /// Losing the last packet in flight leaves the path idle, so the next burst restarts from
+    /// idle before any ACK arrives.
+    #[test]
+    fn losing_the_last_packet_restarts_from_idle() {
+        let mut sim = scripted();
+        sim.send(0, 2);
+        sim.starve();
+        sim.ack(10 * MS, [0], true);
+        sim.lose(20 * MS, 1);
+        sim.starve();
+
+        sim.send(30 * MS, 1);
+        assert!(sim.bbr.idle_restart);
+    }
+
+    /// An empty poll with the window full is window-limited, not starved.
+    #[test]
+    fn full_window_is_not_starvation() {
+        let mut sim = scripted();
+        sim.send(0, sim.bbr.cwnd.div_ceil(1200));
+        sim.starve();
+        assert_eq!(sim.bbr.app_limited, 0);
+    }
+
+    /// An ACK does not mark the connection application-limited on the strength of the poll
+    /// before it.
+    ///
+    /// A sender that fills the window exactly and then runs dry is window-limited at that poll,
+    /// so the starvation report is ignored. The transport still passes that poll's verdict to the
+    /// ACKs that follow, and the window being full is what CheckIfApplicationLimited rejects. The
+    /// next empty poll after the ACK decides with the current inflight instead.
+    #[test]
+    fn ack_does_not_mark_app_limited_from_a_stale_poll() {
+        let mut sim = scripted();
+        let window = sim.bbr.cwnd.div_ceil(1200);
+        sim.send(0, window);
+        sim.starve();
+        assert_eq!(sim.bbr.app_limited, 0);
+
+        sim.ack(10 * MS, [0], true);
+        assert_eq!(
+            sim.bbr.app_limited, 0,
+            "the ACK marked a window-limited flight"
+        );
+        // The application writes more, and those packets measure the network.
+        sim.send(11 * MS, 1);
+        assert!(
+            !sim.bbr.packets[SpaceKind::Data as usize]
+                .back()
+                .unwrap()
+                .is_app_limited
+        );
+    }
+
+    /// Starvation with data in flight marks only packets sent after it, and the limited phase
+    /// ends once they deliver, even when a batched ACK covers both.
+    #[test]
+    fn starvation_boundary_follows_inflight() {
+        let mut sim = scripted();
+        sim.send(0, 3);
+        sim.starve();
+        assert_eq!(sim.bbr.app_limited, 3600);
+
+        // A backlog then holds the sender back, so the ACKs are not app-limited.
+        sim.send(2 * MS, 2);
+        sim.ack(10 * MS, [0, 1], false);
+        assert!(!sim.bbr.rs.unwrap().is_app_limited);
+        assert_eq!(sim.bbr.app_limited, 3600);
+
+        // Packet 4 is the batch's newest, so its label is the sample's.
+        sim.ack(12 * MS, [2, 3, 4], false);
+        assert!(sim.bbr.rs.unwrap().is_app_limited);
+        assert_eq!(sim.bbr.app_limited, 0);
+    }
+
+    /// Startup exits on high loss once the loss round that saw it ends, even though the ACK that
+    /// ends the round also ends QUIC's recovery period.
+    ///
+    /// Eight separate holes appear while one round is in flight, and the packets sent after the
+    /// first of them see three of them lost: well over the 2 % loss threshold.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.1.3>
+    #[test]
+    fn startup_exits_on_high_loss_at_the_loss_round_end() {
+        let mut sim = scripted();
+        sim.round(0, 10, 10 * MS);
+        let a = sim.pn;
+        sim.send(20 * MS, 40);
+        let b = sim.pn;
+        sim.send(25 * MS, 20);
+
+        let lost_a: Vec<u64> = (0..5).map(|i| a + 8 * i).collect();
+        let acked_a: Vec<u64> = (a..b).filter(|pn| !lost_a.contains(pn)).collect();
+        sim.ack_with_losses(30 * MS, acked_a, lost_a, false);
+        let c = sim.pn;
+        sim.send(31 * MS, 10);
+        let lost_b = [b, b + 5, b + 10];
+        let acked_b: Vec<u64> = (b..c).filter(|pn| !lost_b.contains(pn)).collect();
+        sim.ack_with_losses(35 * MS, acked_b, lost_b, false);
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+
+        sim.ack(41 * MS, c..c + 10, false);
+        // Nothing is queued, so Drain also ends on this ACK.
+        assert_ne!(sim.bbr.state, BbrState::Startup);
+        assert!(sim.bbr.full_bw_reached);
+        assert_eq!(sim.bbr.undo_state, Some(BbrState::Startup));
+        assert!(sim.bbr.inflight_longterm < u64::MAX);
+        assert!(!sim.bbr.in_recovery);
+    }
+
+    /// A loss is judged on the lost packet's own transmit snapshot and leaves the last ACK's
+    /// rate sample as it was.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
+    #[test]
+    fn loss_leaves_the_ack_sample_alone() {
+        let mut sim = scripted();
+        sim.round(0, 10, 10 * MS);
+        let before = sim.bbr.rs.unwrap();
+
+        // A probe sends application-limited packets, and one of them is lost.
+        sim.bbr.check_probe_loss = true;
+        sim.bbr.app_limited = sim.bbr.delivered + 1200;
+        sim.send(20 * MS, 2);
+        sim.lose(30 * MS, sim.pn - 2);
+
+        let after = sim.bbr.rs.unwrap();
+        assert_eq!(after.is_app_limited, before.is_app_limited);
+        assert_eq!(after.tx_in_flight, before.tx_in_flight);
+        assert_eq!(after.lost, before.lost);
+    }
+
+    /// A loss during a probe is judged even before the first ACK has produced a rate sample.
+    #[test]
+    fn loss_before_any_sample_bounds_the_probe() {
+        let mut sim = scripted();
+        sim.bbr.check_probe_loss = true;
+        sim.send(0, 10);
+        sim.lose(10 * MS, 0);
+        assert!(sim.bbr.prev_probe_too_high);
+        assert!(!sim.bbr.check_probe_loss);
+        assert!(sim.bbr.inflight_longterm < u64::MAX);
+    }
+
+    /// A lost packet BBR never tracked, such as an ACK-only one, adds nothing to `C.lost`, so it
+    /// cannot inflate later samples' loss rate.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-2.1>
+    #[test]
+    fn untracked_loss_is_not_counted() {
+        let mut sim = scripted();
+        sim.send(0, 2);
+        sim.bbr
+            .on_packet_lost(60, 1000, SpaceKind::Data, sim.at(5 * MS));
+        assert_eq!(sim.bbr.lost, 0);
+        assert_eq!(sim.bbr.inflight, 2400);
+        assert!(!sim.bbr.loss_in_round);
+    }
+
+    /// Persistent congestion cuts cwnd as the draft's RTO does, and leaving the recovery episode
+    /// restores the window it started with.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.4>
+    #[test]
+    fn persistent_congestion_cuts_cwnd_until_recovery_ends() {
+        let mut sim = scripted();
+        sim.round(0, 30, 10 * MS);
+        let before = sim.bbr.cwnd;
+        assert!(before > 8 * 1200);
+
+        let first = sim.pn;
+        sim.send(20 * MS, 10);
+        for pn in first..first + 10 {
+            sim.lose(500 * MS, pn);
+        }
+        sim.bbr.on_congestion_event(
+            sim.at(500 * MS),
+            sim.at(20 * MS),
+            true,
+            false,
+            12_000,
+            first + 9,
+            SpaceKind::Data,
+        );
+        assert_eq!(sim.bbr.cwnd, sim.bbr.min_pipe_cwnd);
+        assert!(sim.bbr.in_recovery);
+
+        // A packet sent after the episode began is acknowledged, which ends it.
+        sim.round(510 * MS, 1, 10 * MS);
+        assert!(!sim.bbr.in_recovery);
+        assert!(
+            sim.bbr.cwnd >= before,
+            "cwnd {} after recovery, {before} before",
+            sim.bbr.cwnd
+        );
+    }
+
+    /// Acknowledged packets leave the tracking queue as soon as nothing older is outstanding, so
+    /// it holds about the packets in flight plus the tail an out-of-order ACK leaves behind.
+    #[test]
+    fn tracking_queue_follows_inflight() {
+        let mut sim = scripted();
+        let queue = |sim: &Sim| sim.bbr.packets[SpaceKind::Data as usize].len();
+        sim.send(0, 100);
+        sim.ack(10 * MS, 0..100, false);
+        assert_eq!(queue(&sim), 0);
+
+        // Packet 100 is still outstanding, so the 99 acknowledged after it wait behind it.
+        sim.send(20 * MS, 100);
+        sim.ack(30 * MS, 101..200, false);
+        assert_eq!(queue(&sim), 100);
+        sim.ack(31 * MS, [100], false);
+        assert_eq!(queue(&sim), 0);
+    }
+
+    /// A packet that leaves flight without an ACK or a loss, such as a lost PMTU probe, leaves
+    /// the tracking queue at once, so the packets acknowledged after it do too. It counts as
+    /// neither delivered nor lost and starts no recovery.
+    /// <https://www.rfc-editor.org/rfc/rfc9000#section-14.4>
+    #[test]
+    fn discarded_packet_leaves_the_tracking_queue() {
+        let mut sim = scripted();
+        let queue = |sim: &Sim| sim.bbr.packets[SpaceKind::Data as usize].len();
+        sim.round(0, 10, 10 * MS);
+        let (delivered, lost) = (sim.bbr.delivered, sim.bbr.lost);
+
+        let probe = sim.pn;
+        sim.send(20 * MS, 10);
+        let i = sim.flight.iter().position(|p| p.pn == probe).unwrap();
+        sim.flight.remove(i);
+        sim.inflight -= sim.mss;
+        sim.bbr
+            .on_packet_discarded(sim.mss as u16, PacketId::data(probe));
+        assert_eq!(sim.bbr.inflight, 9 * sim.mss);
+
+        sim.ack(30 * MS, probe + 1..probe + 10, false);
+        assert_eq!(queue(&sim), 0);
+        assert_eq!(sim.bbr.delivered, delivered + 9 * sim.mss);
+        assert_eq!(sim.bbr.lost, lost);
+        assert!(!sim.bbr.in_recovery);
+    }
+
+    /// The ACK that declares persistent congestion does not also end the recovery it cuts the
+    /// window for, even when it acknowledges packets sent after the episode began. A
+    /// retransmission lost within that recovery does not replace the window it restores.
+    #[test]
+    fn persistent_congestion_outlasts_its_own_ack() {
+        let mut sim = scripted();
+        sim.round(0, 30, 10 * MS);
+        let before = sim.bbr.cwnd;
+
+        let first = sim.pn;
+        sim.send(20 * MS, 10);
+        // The first loss opens the recovery episode at 100 ms.
+        sim.lose(100 * MS, first);
+        let late = sim.pn;
+        sim.send(200 * MS, 6);
+
+        // At 900 ms one ACK delivers the late packets and shows the rest lost for long enough to
+        // be persistent congestion, in the transport's order.
+        let now = sim.at(900 * MS);
+        for pn in late..late + 6 {
+            sim.bbr.on_ack(
+                now,
+                sim.at(200 * MS),
+                1200,
+                pn,
+                SpaceKind::Data,
+                false,
+                &sim.rtt_est,
+            );
+        }
+        for pn in first + 1..first + 10 {
+            sim.bbr.on_packet_lost(1200, pn, SpaceKind::Data, now);
+        }
+        sim.bbr.on_congestion_event(
+            now,
+            sim.at(20 * MS),
+            true,
+            false,
+            10_800,
+            first + 9,
+            SpaceKind::Data,
+        );
+        // Nothing is left in flight, so the window allows one packet, floored at the pipe.
+        assert_eq!(sim.bbr.cwnd, sim.bbr.min_pipe_cwnd);
+        sim.bbr
+            .on_end_acks(now, 0, false, Some(late + 5), SpaceKind::Data);
+        assert!(sim.bbr.in_recovery);
+        assert!(
+            sim.bbr.cwnd < before,
+            "cwnd {} restored at once",
+            sim.bbr.cwnd
+        );
+
+        // A retransmission sent after the declaration is lost too, and the ACK that shows it
+        // acknowledges a newer packet, which ends the recovery.
+        let (rtx, newer) = (late + 6, late + 7);
+        sim.bbr
+            .on_packet_sent(sim.at(910 * MS), 1200, rtx, SpaceKind::Data);
+        sim.bbr
+            .on_packet_sent(sim.at(911 * MS), 1200, newer, SpaceKind::Data);
+        let now = sim.at(950 * MS);
+        sim.bbr.on_ack(
+            now,
+            sim.at(911 * MS),
+            1200,
+            newer,
+            SpaceKind::Data,
+            false,
+            &sim.rtt_est,
+        );
+        sim.bbr.on_packet_lost(1200, rtx, SpaceKind::Data, now);
+        sim.bbr
+            .on_end_acks(now, 0, false, Some(newer), SpaceKind::Data);
+        assert!(!sim.bbr.in_recovery);
+        assert!(
+            sim.bbr.cwnd >= before,
+            "cwnd {} after recovery, {before} before",
+            sim.bbr.cwnd
+        );
+    }
+
+    /// Leaving recovery restores the window the episode started with, but no further than
+    /// `max_inflight`. Here the ACK that ends the episode also measures a lower min RTT, which
+    /// shrinks the BDP below the restored window.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.4>
+    #[test]
+    fn recovery_exit_keeps_the_max_inflight_cap() {
+        let mut sim = probed();
+        // The probe's feedback has ended, so a loss only opens a recovery episode.
+        sim.bbr.check_probe_loss = false;
+        let first = sim.pn;
+        sim.send(10 * MS, 10);
+        sim.lose(15 * MS, first);
+        assert!(sim.bbr.in_recovery);
+        let saved = sim.bbr.prior_cwnd;
+        sim.ack(20 * MS, first + 1..sim.pn, false);
+        assert!(sim.bbr.in_recovery);
+
+        // A packet sent after the episode began is acknowledged after 2ms, which ends it.
+        sim.send(21 * MS, 1);
+        sim.ack(23 * MS, [sim.pn - 1], false);
+        assert!(!sim.bbr.in_recovery);
+        assert_eq!(sim.bbr.min_rtt, Duration::from_millis(2));
+        assert!(
+            sim.bbr.cwnd <= sim.bbr.max_inflight,
+            "cwnd {} above max_inflight {}, restored from {saved}",
+            sim.bbr.cwnd,
+            sim.bbr.max_inflight
+        );
+    }
+
+    /// The Startup pacing rate a 12 KB initial window takes from its first measured RTT.
+    fn startup_rate(rtt_ns: u64) -> f64 {
+        STARTUP_PACING_GAIN * 12_000.0 / Duration::from_nanos(rtt_ns).as_secs_f64()
+    }
+
+    /// The first measured RTT, above or below 1ms, replaces the 1ms estimate of the initial
+    /// pacing rate, and the send quantum follows. `Sim::ack` leaves the RTT estimator untouched,
+    /// as the transport does until after the per-packet ACK callbacks.
+    #[test]
+    fn first_rtt_recalibrates_startup_pacing() {
+        for rtt_ns in [10 * MS, MS / 5] {
+            let mut sim = scripted();
+            sim.round(0, 1, rtt_ns);
+            assert_eq!(sim.bbr.pacing_rate, startup_rate(rtt_ns));
+            let quantum = (sim.bbr.pacing_rate / 1000.0) as u64;
+            assert_eq!(
+                sim.bbr.send_quantum,
+                quantum.clamp(2400, HIGH_PACE_MAX_QUANTUM)
+            );
+        }
+    }
+
+    /// A source that stays application-limited never leaves Startup, yet paces from its
+    /// measured RTT rather than the 1ms estimate.
+    #[test]
+    fn app_limited_startup_paces_from_measured_rtt() {
+        let mut sim = scripted();
+        for i in 0..100 {
+            sim.starve();
+            sim.round(i * 10 * MS, 2, 10 * MS);
+        }
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+        assert_eq!(sim.bbr.pacing_rate, startup_rate(10 * MS));
+    }
+
+    /// Measured bandwidth still raises the recalibrated rate during Startup.
+    #[test]
+    fn startup_pacing_grows_past_measured_rtt() {
+        let mut sim = scripted();
+        for (i, count) in [1, 2, 4, 8, 16, 32].into_iter().enumerate() {
+            sim.round(i as u64 * 10 * MS, count, 10 * MS);
+        }
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+        let rate = STARTUP_PACING_GAIN * sim.bbr.bw * (100.0 - PACING_MARGIN_PERCENT) / 100.0;
+        assert!(rate > startup_rate(10 * MS));
+        assert_eq!(sim.bbr.pacing_rate, rate);
+    }
+
+    /// A scripted `Sim` in PROBE_DOWN after a loss-free probe measured 12 MB/s over a 10ms RTT,
+    /// a 100-packet BDP, with the probe's feedback still arriving.
+    fn probed() -> Sim {
+        let mut sim = scripted();
+        sim.round(0, 100, 10 * MS);
+        sim.bbr.full_bw_reached = true;
+        sim.bbr.check_probe_loss = true;
+        sim.bbr.enter_probe_bw(sim.at(10 * MS));
+        sim
+    }
+
+    /// Finishing a probe ages the max-bw window once, so cruise rounds keep the probe's maximum,
+    /// and a later cruise loss cuts only the short-term model.
+    #[test]
+    fn probe_feedback_finishes_once() {
+        let mut sim = probed();
+        let cycle = sim.bbr.cycle_count;
+        // Cruise at half the probed rate for longer than the filter window.
+        for i in 0..5 {
+            sim.round(10 * MS + i * 20 * MS, 100, 20 * MS);
+        }
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+        assert_eq!(sim.bbr.cycle_count, cycle + 1);
+        assert_eq!(sim.bbr.max_bw, 12_000_000.0);
+        assert!(!sim.bbr.check_probe_loss);
+
+        // Lose 10% of the next round, revealed by the ACK of the rest.
+        let first = sim.pn;
+        sim.send(110 * MS, 100);
+        sim.ack_with_losses(130 * MS, first + 10..sim.pn, first..first + 10, false);
+        // The loss round restarts after this ACK's deliveries, so the short-term model takes
+        // the cut when the next round ends.
+        sim.round(130 * MS, 100, 20 * MS);
+        assert_eq!(sim.bbr.inflight_longterm, u64::MAX);
+        assert!(sim.bbr.bw_shortterm < f64::INFINITY);
+    }
+
+    /// The ACK that reveals a probe's loss keeps the loss's cut to `inflight_longterm`.
+    ///
+    /// The ACK that declares a packet lost acknowledges packets sent after it, at the probe's
+    /// peak. Its rate sample must count the losses it revealed, or it reads as a safe loss rate
+    /// and raises `inflight_longterm` back to that peak.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
+    #[test]
+    fn ack_revealing_a_probe_loss_keeps_the_cut() {
+        let mut sim = probed();
+        sim.bbr.start_probe_bw_up();
+        sim.bbr.check_probe_loss = true;
+        sim.bbr.inflight_longterm = 200 * 1200;
+
+        let first = sim.pn;
+        sim.send(20 * MS, 100);
+        // 3 of 100 lost: more than the 2 % threshold.
+        sim.ack_with_losses(40 * MS, first + 3..first + 100, first..first + 3, false);
+        // The probe ended; with nothing left in flight it is already past DOWN.
+        assert_ne!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+        assert!(sim.bbr.prev_probe_too_high);
+        assert!(
+            sim.bbr.inflight_longterm < 100 * 1200,
+            "inflight_longterm {} back at the probe's peak",
+            sim.bbr.inflight_longterm
+        );
+        assert_eq!(sim.bbr.rs.unwrap().lost, 3 * 1200);
+    }
+
+    /// Probe feedback that ends on an application-limited round finishes without aging the
+    /// window, and later rounds do not finish it again.
+    #[test]
+    fn app_limited_probe_feedback_finishes_once() {
+        let mut sim = probed();
+        let cycle = sim.bbr.cycle_count;
+        sim.starve();
+        sim.round(10 * MS, 100, 20 * MS);
+        assert!(sim.bbr.rs.unwrap().is_app_limited);
+        assert!(!sim.bbr.check_probe_loss);
+
+        for i in 1..5 {
+            sim.round(10 * MS + i * 20 * MS, 100, 20 * MS);
+        }
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+        assert_eq!(sim.bbr.cycle_count, cycle);
+        assert_eq!(sim.bbr.max_bw, 12_000_000.0);
+    }
+
+    /// ProbeRTT drains to half the BDP that the expired window measured, not half of one an
+    /// inflated RTT sample at expiry implies.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.5>
+    #[test]
+    fn probe_rtt_cwnd_uses_the_expired_min_rtt() {
+        let mut sim = probed();
+        // 100 packets in 10 ms: 12 MB/s over a 10 ms min RTT is a 120 kB BDP.
+        assert_eq!(sim.bbr.min_rtt, Duration::from_millis(10));
+        sim.bbr.min_rtt_filter_len = Duration::from_millis(50);
+
+        // The window expires on an ACK whose RTT a 20 ms queue inflates.
+        sim.round(100 * MS, 100, 30 * MS);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        assert_eq!(sim.bbr.min_rtt, Duration::from_millis(30));
+        assert_eq!(sim.bbr.probe_rtt_cwnd(), 60_000);
+        assert!(sim.bbr.cwnd <= 60_000, "cwnd {}", sim.bbr.cwnd);
+    }
+
+    /// A flow that idles between frames refreshes its min RTT from the idle restarts and never
+    /// pays for ProbeRTT, even across several expiries of the min-RTT window.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.4.2>
+    #[test]
+    fn idle_between_frames_never_enters_probe_rtt() {
+        let mut sim = scripted();
+        for frame in 0..300 {
+            let sent_ns = frame * 100 * MS;
+            let first = sim.pn;
+            sim.send(sent_ns, 2);
+            sim.starve();
+            sim.ack(sent_ns + 40 * MS, first..sim.pn, true);
+            sim.starve();
+            assert_ne!(sim.bbr.state, BbrState::ProbeRtt, "frame {frame}");
+        }
+        // The window expired at least twice, and each expiry refreshed it.
+        let stamp = sim.bbr.min_rtt_stamp.expect("min RTT measured");
+        assert!(stamp > sim.at(20_000 * MS));
+    }
+
+    /// ProbeRTT entered mid-probe ends the probe's feedback: the window ages once, on entry, and
+    /// neither ProbeRTT's protected rounds nor later cruise rounds age it again.
+    #[test]
+    fn probe_rtt_finishes_probe_feedback_once() {
+        let mut sim = probed();
+        sim.bbr.start_probe_bw_up();
+        sim.round(10 * MS, 100, 10 * MS);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+        let cycle = sim.bbr.cycle_count;
+
+        // The min RTT expires on the next round.
+        sim.bbr.min_rtt_filter_len = Duration::ZERO;
+        sim.round(20 * MS, 100, 10 * MS);
+        sim.bbr.min_rtt_filter_len = Duration::from_secs(MIN_RTT_FILTER_LEN_SEC);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        assert_eq!(sim.bbr.cycle_count, cycle + 1);
+
+        let mut now = 30 * MS;
+        while sim.bbr.state == BbrState::ProbeRtt {
+            sim.round(now, 100, 10 * MS);
+            now += 10 * MS;
+            assert!(now < 1000 * MS, "ProbeRTT never ended");
+        }
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+        assert_eq!(sim.bbr.cycle_count, cycle + 1);
+        assert!(!sim.bbr.check_probe_loss);
+
+        for i in 0..5 {
+            sim.round(now + i * 10 * MS, 100, 10 * MS);
+        }
+        assert_eq!(sim.bbr.cycle_count, cycle + 1);
+    }
+
+    /// A scripted `Sim` that has just entered ProbeRTT after measuring 12 MB/s over a 10ms RTT,
+    /// with a max-bw window that has since aged, so any unprotected sample replaces the maximum.
+    fn probing_rtt() -> Sim {
+        let mut sim = probed();
+        sim.bbr.min_rtt_filter_len = Duration::ZERO;
+        sim.round(10 * MS, 100, 10 * MS);
+        sim.bbr.min_rtt_filter_len = Duration::from_secs(MIN_RTT_FILTER_LEN_SEC);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        // Age the window: the next admitted sample replaces the maximum.
+        sim.bbr.max_bw_filter = MaxBwFilter::default();
+        sim
+    }
+
+    /// Every packet sent during ProbeRTT, from the ACK that enters it, is application-limited, so
+    /// its reduced rate cannot replace the maximum, even when acknowledged after ProbeRTT ends.
+    /// Normal sampling resumes once those packets deliver, and the same rate then counts.
+    #[test]
+    fn probe_rtt_protects_its_samples() {
+        let mut sim = probing_rtt();
+        let newest_limited = |sim: &Sim| {
+            sim.bbr.packets[SpaceKind::Data as usize]
+                .back()
+                .unwrap()
+                .is_app_limited
+        };
+
+        // Each 10ms, send 4 packets and acknowledge the previous 4.
+        let mut now = 20 * MS;
+        sim.send(now, 4);
+        assert!(newest_limited(&sim));
+        while sim.bbr.state == BbrState::ProbeRtt {
+            let first = sim.pn - 4;
+            now += 10 * MS;
+            sim.send(now, 4);
+            assert!(newest_limited(&sim));
+            sim.ack(now, first..first + 4, false);
+            assert_eq!(sim.bbr.max_bw, 12_000_000.0);
+            assert!(now < 1000 * MS, "ProbeRTT never ended");
+        }
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+
+        // The last batch sent during ProbeRTT delivers after it ends.
+        now += 10 * MS;
+        sim.ack(now, sim.pn - 4..sim.pn, false);
+        assert!(sim.bbr.rs.unwrap().is_app_limited);
+        assert_eq!(sim.bbr.max_bw, 12_000_000.0);
+
+        // One more round delivers past the protected interval, then 480 KB/s is a real sample.
+        sim.round(now, 4, 10 * MS);
+        assert_eq!(sim.bbr.app_limited, 0);
+        sim.round(now + 10 * MS, 4, 10 * MS);
+        assert!(!sim.bbr.rs.unwrap().is_app_limited);
+        assert_eq!(sim.bbr.max_bw, 480_000.0);
+    }
+
+    /// ProbeRTT protects its samples even while inflight fills its window, as when a
+    /// window-exempt PTO probe goes out on top of a full window.
+    #[test]
+    fn probe_rtt_protects_samples_beyond_its_window() {
+        let mut sim = probing_rtt();
+        let first = sim.pn;
+        sim.send(20 * MS, sim.bbr.cwnd / sim.mss + 1);
+
+        // Delivering one packet leaves a full window in flight.
+        sim.ack(30 * MS, first..first + 1, false);
+        assert_eq!(sim.inflight, sim.bbr.cwnd);
+        let probe = sim.pn;
+        sim.send(30 * MS, 1);
+
+        sim.ack(40 * MS, probe..probe + 1, false);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        assert_eq!(sim.bbr.max_bw, 12_000_000.0);
+    }
+
+    /// A backlogged sender whose window a late ACK empties has not gone idle, so ProbeRTT still
+    /// waits out the round after its window was reached before it exits.
+    #[test]
+    fn probe_rtt_waits_its_round_through_an_emptied_window() {
+        let mut sim = probed();
+        let first = sim.pn;
+        sim.send(10 * MS, 100);
+        sim.bbr.min_rtt_filter_len = Duration::ZERO;
+        sim.ack(20 * MS, first..first + 40, false);
+        sim.bbr.min_rtt_filter_len = Duration::from_secs(MIN_RTT_FILTER_LEN_SEC);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+
+        // Inflight reaches the ProbeRTT window, which the sender then fills.
+        sim.ack(22 * MS, first + 40..first + 50, false);
+        assert!(sim.bbr.probe_rtt_done_stamp.is_some());
+        assert_eq!(sim.inflight, sim.bbr.cwnd);
+
+        // One ACK after the ProbeRTT duration delivers the whole window.
+        sim.ack(230 * MS, first + 50..first + 100, false);
+        assert_eq!(sim.inflight, 0);
+        assert!(!sim.bbr.probe_rtt_round_done);
+
+        sim.send(230 * MS, 1);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        sim.ack(240 * MS, sim.pn - 1..sim.pn, false);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+    }
+
+    /// A flow that finishes ProbeRTT's round and then goes idle past its duration exits ProbeRTT
+    /// before its next send, restoring the window for the new flight.
+    #[test]
+    fn probe_rtt_exits_on_restart_after_its_round() {
+        let mut sim = probing_rtt();
+        sim.round(20 * MS, 1, 10 * MS);
+        assert!(sim.bbr.probe_rtt_round_done);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+
+        sim.starve();
+        sim.send(300 * MS, 1);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+    }
+
+    /// A sample above the maximum still raises it during ProbeRTT.
+    #[test]
+    fn probe_rtt_admits_a_higher_sample() {
+        let mut sim = probing_rtt();
+        sim.round(20 * MS, 200, 10 * MS);
+        assert!(sim.bbr.rs.unwrap().is_app_limited);
+        assert_eq!(sim.bbr.max_bw, 24_000_000.0);
+    }
+
+    /// A scripted `Sim` in PROBE_UP with a 100,000-byte long-term bound, a 10,000-byte BDP, a
+    /// 20,000-byte cwnd, and ten packets in flight, so one lost packet is too much loss.
+    fn probing_up() -> Sim {
+        let mut sim = scripted();
+        sim.round(0, 10, 10 * MS);
+        sim.bbr.full_bw_reached = true;
+        sim.bbr.start_probe_bw_up();
+        sim.bbr.check_probe_loss = true;
+        sim.bbr.inflight_longterm = 100_000;
+        sim.bbr.bdp = 10_000;
+        sim.bbr.cwnd = 20_000;
+        sim.send(10 * MS, 10);
+        sim
+    }
+
+    /// Every loss of one recovery episode, even across ACKs, keeps the snapshot taken when the
+    /// episode began, so declaring it spurious restores the model, window, and probe.
+    #[test]
+    fn spurious_episode_restores_its_first_snapshot() {
+        let mut sim = probing_up();
+        sim.lose(15 * MS, 10);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        let bound = sim.bbr.inflight_longterm;
+        assert!(bound < 100_000);
+        sim.ack(16 * MS, [11], false);
+        sim.lose(17 * MS, 12);
+        assert_eq!(sim.bbr.inflight_longterm, bound);
+        assert!(sim.bbr.cwnd < 20_000);
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.inflight_longterm, 100_000);
+        assert_eq!(sim.bbr.cwnd, 20_000);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Refill));
+    }
+
+    /// A probe restarted by undoing its loss exit reacts to loss again.
+    #[test]
+    fn restarted_probe_reacts_to_loss() {
+        let mut sim = probing_up();
+        sim.lose(15 * MS, 10);
+        sim.bbr.on_spurious_congestion_event();
+        sim.ack(20 * MS, 11..20, false);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+
+        // Lose half of the next round.
+        let first = sim.pn;
+        sim.send(20 * MS, 10);
+        for pn in (first..sim.pn).step_by(2) {
+            sim.lose(25 * MS, pn);
+        }
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        assert!(sim.bbr.inflight_longterm < 100_000);
+    }
+
+    /// A loss of a packet sent after the episode began starts a new episode with a new snapshot,
+    /// so undoing it keeps the earlier episode's real reduction. Snapshotting on every loss also
+    /// passes this; it guards against keeping one snapshot for too long.
+    #[test]
+    fn new_episode_takes_a_new_snapshot() {
+        let mut sim = probing_up();
+        sim.lose(15 * MS, 10);
+        let bound = sim.bbr.inflight_longterm;
+        sim.send(16 * MS, 1);
+        sim.lose(30 * MS, sim.pn - 1);
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.inflight_longterm, bound);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+    }
+
+    /// A new episode inside an earlier one saves the window the earlier one already cut, so
+    /// undoing the new episode keeps that cut along with the earlier episode's bound.
+    #[test]
+    fn new_episode_saves_the_cut_window() {
+        let mut sim = probing_up();
+        sim.ack(14 * MS, [11], false);
+        sim.bbr.start_probe_bw_down(sim.at(14 * MS));
+        // The probe's feedback is still arriving, so a loss cuts the bound without a state change.
+        sim.bbr.check_probe_loss = true;
+        sim.lose(15 * MS, 10);
+        // An ACK from the lost packet's flight cuts the window without ending the loss round.
+        sim.ack(16 * MS, [12], false);
+        assert!(sim.bbr.loss_in_round);
+        let cwnd = sim.bbr.cwnd;
+        assert!(cwnd < 20_000);
+        sim.send(16 * MS, 1);
+        sim.lose(17 * MS, sim.pn - 1);
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.cwnd, cwnd);
+    }
+
+    /// ProbeRTT entered during a recovery episode keeps the episode's saved window: undoing the
+    /// episode keeps ProbeRTT's bound, and ProbeRTT's exit restores the window.
+    #[test]
+    fn probe_rtt_keeps_the_episode_window() {
+        let mut sim = probing_up();
+        sim.lose(15 * MS, 10);
+        // The next ACK cuts the window to the reduced model.
+        sim.ack(20 * MS, [11], false);
+        assert!(sim.bbr.cwnd < 20_000);
+        // The min RTT expires on the following ACK.
+        sim.bbr.min_rtt_filter_len = Duration::ZERO;
+        sim.ack(21 * MS, 12..20, false);
+        sim.bbr.min_rtt_filter_len = Duration::from_secs(MIN_RTT_FILTER_LEN_SEC);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        assert!(sim.bbr.in_recovery);
+        let bound = sim.bbr.probe_rtt_cwnd();
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.cwnd, bound);
+        let mut now = 30 * MS;
+        while sim.bbr.state == BbrState::ProbeRtt {
+            sim.round(now, 1, 10 * MS);
+            now += 10 * MS;
+            assert!(now < 1000 * MS, "ProbeRTT never ended");
+        }
+        assert!(sim.bbr.cwnd >= 20_000);
+    }
+
+    /// An episode that starts in ProbeRTT keeps the window saved on entering ProbeRTT, which
+    /// ProbeRTT's exit restores.
+    #[test]
+    fn probe_rtt_episode_keeps_the_saved_window() {
+        let mut sim = probing_up();
+        sim.bbr.min_rtt_filter_len = Duration::ZERO;
+        sim.ack(20 * MS, 10..20, false);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        let saved = sim.bbr.prior_cwnd;
+        assert!(sim.bbr.cwnd < saved);
+
+        sim.send(20 * MS, 1);
+        sim.lose(25 * MS, sim.pn - 1);
+        assert_eq!(sim.bbr.prior_cwnd, saved);
+    }
+
+    /// Undoing a Startup high-loss exit from within ProbeRTT stays in ProbeRTT, which then
+    /// returns to Startup instead of cruising.
+    #[test]
+    fn spurious_startup_exit_resumes_startup_after_probe_rtt() {
+        let mut sim = scripted();
+        sim.round(0, 100, 10 * MS);
+        // Lose six discontiguous packets of the next round.
+        let first = sim.pn;
+        sim.send(10 * MS, 100);
+        for i in 0..6 {
+            sim.lose(15 * MS, first + 2 * i);
+        }
+        let delivered = (first..sim.pn).filter(|pn| *pn >= first + 12 || (pn - first) % 2 == 1);
+        sim.ack(20 * MS, delivered, false);
+        assert!(sim.bbr.full_bw_reached);
+        assert_ne!(sim.bbr.state, BbrState::Startup);
+
+        // The min RTT expires on the next round.
+        sim.bbr.min_rtt_filter_len = Duration::ZERO;
+        sim.round(20 * MS, 100, 10 * MS);
+        sim.bbr.min_rtt_filter_len = Duration::from_secs(MIN_RTT_FILTER_LEN_SEC);
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.state, BbrState::ProbeRtt);
+        let mut now = 30 * MS;
+        while sim.bbr.state == BbrState::ProbeRtt {
+            sim.round(now, 100, 10 * MS);
+            now += 10 * MS;
+            assert!(now < 1000 * MS, "ProbeRTT never ended");
+        }
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+    }
+
+    /// Packet size for the packet identity tests.
+    const PACKET: u16 = 1200;
+    const INITIAL_0: PacketId = PacketId {
+        space: SpaceKind::Initial,
+        number: 0,
+    };
+    const INITIAL_1: PacketId = PacketId {
+        space: SpaceKind::Initial,
+        number: 1,
+    };
+    const HANDSHAKE_0: PacketId = PacketId {
+        space: SpaceKind::Handshake,
+        number: 0,
+    };
+
+    /// Packet numbers restart in every space, so an ACK for Handshake packet 0 must sample the
+    /// Handshake packet, not Initial packet 0 sent earlier with a different delivery snapshot.
+    #[test]
+    fn ack_samples_the_packet_from_its_own_space() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), PACKET);
+        let rtt = RttEstimator::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let c: &mut dyn Controller = &mut bbr;
+
+        c.on_packet_space_sent(at(0), PACKET, INITIAL_0);
+        c.on_packet_space_sent(at(1), PACKET, INITIAL_1);
+        c.on_packet_space_acked(at(10), at(0), PACKET as u64, INITIAL_0, false, &rtt);
+        c.on_end_acks(at(10), PACKET as u64, false, Some(0));
+        // Sent after Initial 0 was delivered, so its snapshot counts that delivery.
+        c.on_packet_space_sent(at(11), PACKET, HANDSHAKE_0);
+        c.on_packet_space_acked(at(20), at(11), PACKET as u64, HANDSHAKE_0, false, &rtt);
+
+        let rs = bbr.rs.expect("rate sample");
+        assert_eq!(rs.last_packet.send_time, at(11));
+        assert_eq!(rs.prior_delivered, PACKET as u64);
+        assert_eq!(rs.rtt, Duration::from_millis(9));
+    }
+
+    /// Send times, in ms after `t0`, of the packets BBR still tracks across every space.
+    fn tracked_send_ms(bbr: &Bbr3, t0: Instant) -> Vec<u128> {
+        let mut times: Vec<_> = bbr
+            .packets
+            .iter()
+            .flatten()
+            .map(|p| (p.send_time - t0).as_millis())
+            .collect();
+        times.sort();
+        times
+    }
+
+    /// A loss reported for Handshake packet 0 must remove that packet, not Initial packet 0.
+    #[test]
+    fn loss_removes_the_packet_from_its_own_space() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), PACKET);
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let c: &mut dyn Controller = &mut bbr;
+
+        c.on_packet_space_sent(at(0), PACKET, INITIAL_0);
+        c.on_packet_space_sent(at(1), PACKET, INITIAL_1);
+        c.on_packet_space_sent(at(2), PACKET, HANDSHAKE_0);
+        c.on_packet_space_lost(PACKET, HANDSHAKE_0, at(10));
+
+        assert_eq!(
+            tracked_send_ms(&bbr, t0),
+            [0, 1],
+            "only Handshake 0, sent at 2ms, is gone"
+        );
+        assert_eq!(bbr.last_lost_packet, Some((SpaceKind::Handshake, 0)));
+    }
+
+    /// A CE mark loses nothing, so the packet an ECN congestion event names stays tracked,
+    /// where it was once removed as lost.
+    #[test]
+    fn ce_keeps_the_marked_packet_tracked() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), PACKET);
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let c: &mut dyn Controller = &mut bbr;
+
+        c.on_packet_space_sent(at(0), PACKET, INITIAL_0);
+        c.on_packet_space_sent(at(1), PACKET, INITIAL_1);
+        c.on_packet_space_sent(at(2), PACKET, HANDSHAKE_0);
+        c.on_congestion_event_space(at(10), at(2), false, true, 0, HANDSHAKE_0);
+
+        assert_eq!(tracked_send_ms(&bbr, t0), [0, 1, 2]);
+        assert_eq!(bbr.lost, 0);
+    }
+
+    /// Rounds of 1, 2, 4, ..., 128 packets, 20ms apart, each acknowledged 10ms after it is sent,
+    /// with every ACK reporting CE marks or none.
+    fn doubling(ce: bool) -> Sim {
+        let mut sim = scripted();
+        for i in 0..8 {
+            let (now, count) = (i * 20 * MS, 1 << i);
+            match ce {
+                true => sim.round_ce(now, count, 10 * MS),
+                false => sim.round(now, count, 10 * MS),
+            }
+        }
+        sim
+    }
+
+    /// CE marks stop Startup and cut the sending load while the unmarked control keeps
+    /// doubling. Before, both stayed in Startup with the same window and pacing rate.
+    #[test]
+    fn startup_stops_on_ce() {
+        let control = doubling(false);
+        assert_eq!(control.bbr.state, BbrState::Startup);
+        assert_eq!(control.bbr.window(), 318_000);
+        assert!(control.bbr.recovery_start_time.is_none());
+
+        // The scripted sender ignores the window, so the model still sees the doubled flight.
+        let marked = doubling(true);
+        assert!(marked.bbr.full_bw_reached);
+        assert_eq!(marked.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+        assert!(marked.bbr.window() * 2 < control.bbr.window());
+        assert!(marked.bbr.pacing_rate * 2.0 < control.bbr.pacing_rate);
+        // A mark is not a loss.
+        assert_eq!(marked.bbr.lost, 0);
+        assert_eq!(marked.bbr.loss_events_in_round, 0);
+    }
+
+    /// Startup ends once two consecutive rounds come back mostly CE-marked, as Linux BBRv3's
+    /// `bbr_check_ecn_too_high_in_startup` does, and bounds inflight by the BDP.
+    #[test]
+    fn startup_drains_after_two_marked_rounds() {
+        let mut sim = scripted();
+        sim.round(0, 10, 10 * MS);
+        sim.round_ce(10 * MS, 20, 10 * MS);
+        sim.round_ce(20 * MS, 40, 10 * MS);
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+        // The second marked round is counted when the next round starts.
+        let pacing = sim.bbr.pacing_rate;
+        sim.round(30 * MS, 80, 10 * MS);
+        assert!(sim.bbr.full_bw_reached);
+        assert_ne!(sim.bbr.state, BbrState::Startup);
+        assert!(sim.bbr.pacing_rate < pacing);
+        assert!(sim.bbr.inflight_longterm < u64::MAX);
+    }
+
+    /// A single CE-marked round, such as cross traffic briefly filling a shared AQM queue, does
+    /// not end Startup, and neither do rounds where under half the packets are marked.
+    #[test]
+    fn startup_survives_sparse_ce() {
+        let mut sim = scripted();
+        let mut count = 10;
+        let mut now = 0;
+        // Doubling rounds, so the bandwidth keeps growing, each reporting the share of its
+        // packets the peer saw CE-marked.
+        let mut round = |sim: &mut Sim, ce_share: f64| {
+            sim.send(now, count);
+            sim.ack(now + 10 * MS, sim.pn - count..sim.pn, false);
+            // As the transport reports an ACK's ECN counts, then a congestion event if CE grew.
+            let ce = (count as f64 * ce_share) as u64;
+            sim.bbr.on_ecn_feedback(count, ce);
+            if ce > 0 {
+                let ack = sim.at(now + 10 * MS);
+                sim.bbr.on_congestion_event(
+                    ack,
+                    sim.at(now),
+                    false,
+                    true,
+                    0,
+                    sim.pn - 1,
+                    SpaceKind::Data,
+                );
+            }
+            now += 10 * MS;
+            count *= 2;
+        };
+        round(&mut sim, 0.0);
+        round(&mut sim, 1.0);
+        round(&mut sim, 0.0);
+        for _ in 0..4 {
+            round(&mut sim, 0.4);
+        }
+        assert_eq!(sim.bbr.state, BbrState::Startup);
+        assert!(!sim.bbr.full_bw_reached);
+    }
+
+    /// CE ends a bandwidth probe as too much loss does, bounding inflight by the flight that drew
+    /// the marks; the unmarked control keeps probing.
+    #[test]
+    fn probe_up_stops_on_ce() {
+        let mut control = probing_up();
+        control.ack(20 * MS, 10..20, false);
+        assert_eq!(control.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+
+        let mut marked = probing_up();
+        marked.ack_ce(20 * MS, 10..20);
+        assert_eq!(marked.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        // Packet 19 was sent with ten packets in flight.
+        assert_eq!(marked.bbr.inflight_longterm, 12_000);
+        assert!(marked.bbr.window() <= 12_000);
+        assert!(marked.bbr.window() < control.bbr.window());
+        assert!(marked.bbr.pacing_rate < control.bbr.pacing_rate);
+    }
+
+    /// The transport names the ACK's largest packet, which can be an ACK-only packet BBR never
+    /// tracked; the probe is still bounded, by the ACK's rate sample.
+    #[test]
+    fn probe_up_ce_on_an_untracked_packet_bounds_inflight() {
+        let mut sim = probing_up();
+        sim.ack(20 * MS, 10..20, false);
+        let now = sim.at(20 * MS);
+        sim.bbr
+            .on_congestion_event(now, now, false, true, 0, 1000, SpaceKind::Data);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        assert_eq!(sim.bbr.inflight_longterm, 12_000);
+    }
+
+    /// CE on the ACK that itself ends the probe still bounds it, as the probe's feedback is
+    /// still arriving.
+    #[test]
+    fn ce_on_the_probe_ending_ack_bounds_inflight() {
+        let mut sim = probing_up();
+        // This ACK finds the bandwidth plateau and leaves ProbeUp before its CE is reported.
+        sim.bbr.full_bw_now = true;
+        sim.ack_ce(20 * MS, 10..20);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        assert_eq!(sim.bbr.inflight_longterm, 12_000);
+    }
+
+    /// CE on an ACK of only untracked packets stops the probe without bounding it by an older
+    /// ACK's sample.
+    #[test]
+    fn ce_without_a_sample_keeps_the_bound() {
+        let mut sim = probing_up();
+        let now = sim.at(20 * MS);
+        sim.bbr
+            .on_end_acks(now, sim.inflight, false, Some(1000), SpaceKind::Data);
+        sim.bbr
+            .on_congestion_event(now, now, false, true, 0, 1000, SpaceKind::Data);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        assert_eq!(sim.bbr.inflight_longterm, 100_000);
+    }
+
+    /// The transport reports an ACK's losses before its CE event. A loss too small to show
+    /// inflight too high leaves the probe running, and CE then bounds the probe by the marked
+    /// ACK's own sample.
+    #[test]
+    fn ce_after_loss_detection_bounds_by_the_ack_sample() {
+        let mut sim = probing_up();
+        // Packet 109 is sent with 100 packets in flight, so losing it alone stays under
+        // LOSS_THRESH.
+        sim.send(10 * MS, 90);
+        sim.ack_with_losses(20 * MS, 10..20, [109], false);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+        let now = sim.at(20 * MS);
+        sim.bbr
+            .on_congestion_event(now, sim.at(10 * MS), false, true, 0, 19, SpaceKind::Data);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        // Packet 19 was sent with ten packets in flight.
+        assert_eq!(sim.bbr.inflight_longterm, 12_000);
+    }
+
+    /// A scripted `Sim` cruising after a loss-free probe of 12 MB/s over a 10ms RTT.
+    fn cruising() -> Sim {
+        let mut sim = probed();
+        for i in 0..5 {
+            sim.round(10 * MS + i * 20 * MS, 100, 20 * MS);
+        }
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+        sim
+    }
+
+    /// Starts a probe from CRUISE with `inflight_longterm` at 40 packets, and returns once it is
+    /// in ProbeBW_UP with 45 packets sent and two of them acknowledged.
+    fn probing_past_inflight_longterm(prev_probe_too_high: bool) -> Sim {
+        let mut sim = cruising();
+        sim.bbr.inflight_longterm = 40 * 1200;
+        sim.bbr.prev_probe_too_high = prev_probe_too_high;
+        sim.bbr.start_probe_bw_refill();
+        sim.round(200 * MS, 10, 20 * MS);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+        let first = sim.pn;
+        sim.send(230 * MS, 45);
+        sim.ack(250 * MS, [first, first + 1], false);
+        sim
+    }
+
+    /// After a probe that went too high, the next probe stops as soon as inflight reaches
+    /// `inflight_longterm`, and when its feedback shows no excess loss, BBR probes again at once.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.6>
+    #[test]
+    fn precautionary_probe_stops_at_inflight_longterm_then_reprobes() {
+        let mut sim = probing_past_inflight_longterm(true);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Down));
+        assert!(sim.bbr.prev_probe_precautionary);
+        assert!(!sim.bbr.prev_probe_too_high);
+
+        // The rest of the probe and a round sent after it deliver without loss.
+        let rest = sim.pn - 43..sim.pn;
+        sim.ack(251 * MS, rest, false);
+        sim.round(260 * MS, 10, 20 * MS);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Refill));
+        assert!(!sim.bbr.prev_probe_precautionary);
+    }
+
+    /// A precautionary probe whose feedback shows excess loss does not probe again at once.
+    #[test]
+    fn lossy_precautionary_probe_waits_for_the_next_cycle() {
+        let mut sim = probing_past_inflight_longterm(true);
+        assert!(sim.bbr.prev_probe_precautionary);
+
+        let first = sim.pn - 43;
+        sim.ack_with_losses(252 * MS, first + 5..sim.pn, first..first + 5, false);
+        assert!(sim.bbr.prev_probe_too_high);
+        sim.round(260 * MS, 10, 20 * MS);
+        assert!(matches!(
+            sim.bbr.state,
+            BbrState::ProbeBw(ProbeBwSubstate::Down | ProbeBwSubstate::Cruise)
+        ));
+    }
+
+    /// Without a previous probe that went too high, ProbeBW_UP keeps probing past
+    /// `inflight_longterm`.
+    #[test]
+    fn clean_probe_continues_past_inflight_longterm() {
+        let sim = probing_past_inflight_longterm(false);
+        assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Up));
+        assert!(!sim.bbr.prev_probe_precautionary);
+    }
+
+    /// A loss round in CRUISE lowers the cwnd target with the short-term bandwidth, not only the
+    /// pacing rate.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.6.4.2>
+    #[test]
+    fn cruise_loss_sizes_cwnd_from_short_term_bw() {
+        let mut sim = cruising();
+        let first = sim.pn;
+        sim.send(110 * MS, 100);
+        for pn in first..first + 10 {
+            sim.lose(120 * MS, pn);
+        }
+        sim.ack(130 * MS, first + 10..first + 100, false);
+        sim.round(140 * MS, 100, 20 * MS);
+        assert!(sim.bbr.bw_shortterm < sim.bbr.max_bw);
+        assert_eq!(sim.bbr.bw, sim.bbr.bw_shortterm);
+
+        let bdp = math::round(sim.bbr.bw * sim.bbr.min_rtt.as_secs_f64()) as u64;
+        assert_eq!(sim.bbr.bdp, bdp);
+        let expected = Ord::max(
+            2 * bdp + sim.bbr.extra_acked,
+            Ord::max(sim.bbr.offload_budget, sim.bbr.min_pipe_cwnd),
+        );
+        assert_eq!(sim.bbr.max_inflight, expected);
+    }
+
+    /// The bandwidth estimate is BBR.bw: a loss round while cruising lowers it with
+    /// `bw_shortterm`, and undoing those losses as spurious lifts it again before the next ACK.
+    #[test]
+    fn bandwidth_estimate_follows_the_short_term_model() {
+        let estimate = |sim: &Sim| sim.bbr.metrics().bandwidth_estimate.unwrap();
+        let bits = |bytes_per_sec: f64| math::round(bytes_per_sec * 8.0) as u64;
+        let mut sim = cruising();
+        let max_bw = sim.bbr.max_bw;
+        assert_eq!(estimate(&sim), bits(max_bw));
+
+        // Lose 10% of a round, revealed by the ACK of the rest; the next round ends the loss
+        // round and cuts the short-term model.
+        let first = sim.pn;
+        sim.send(110 * MS, 100);
+        sim.ack_with_losses(130 * MS, first + 10..first + 100, first..first + 10, false);
+        sim.round(130 * MS, 100, 20 * MS);
+        assert_eq!(sim.bbr.max_bw, max_bw);
+        assert!(sim.bbr.bw_shortterm < max_bw);
+        assert_eq!(estimate(&sim), bits(sim.bbr.bw_shortterm));
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.bw_shortterm, f64::INFINITY);
+        assert_eq!(estimate(&sim), bits(max_bw));
+    }
+
+    /// CE while cruising lowers the short-term model when the round ends, as loss does.
+    #[test]
+    fn cruise_lowers_short_term_model_on_ce() {
+        let mut control = cruising();
+        control.round(110 * MS, 100, 20 * MS);
+        control.round(130 * MS, 100, 20 * MS);
+        assert_eq!(control.bbr.inflight_shortterm, u64::MAX);
+
+        let mut marked = cruising();
+        marked.round_ce(110 * MS, 100, 20 * MS);
+        marked.round(130 * MS, 100, 20 * MS);
+        assert_eq!(marked.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+        assert!(marked.bbr.inflight_shortterm < u64::MAX);
+        assert!(marked.bbr.window() < control.bbr.window());
+    }
+
+    /// Several ACKs reporting CE in one recovery episode respond as one does, even once the
+    /// first has ended the probe; a mark on a packet sent after the episode began responds
+    /// again.
+    #[test]
+    fn ce_responds_once_per_recovery_episode() {
+        let mut once = probing_up();
+        let mut several = probing_up();
+        once.ack_ce(20 * MS, 10..15);
+        several.ack_ce(20 * MS, 10..15);
+        once.ack(21 * MS, 15..20, false);
+        several.ack_ce(21 * MS, 15..20);
+        for sim in [&mut once, &mut several] {
+            sim.round(21 * MS, 10, 10 * MS);
+            sim.round(31 * MS, 10, 10 * MS);
+        }
+        assert_eq!(several.bbr.inflight_shortterm, once.bbr.inflight_shortterm);
+        assert_eq!(several.bbr.window(), once.bbr.window());
+
+        // The next marked round is a new episode.
+        let cut = several.bbr.inflight_shortterm;
+        several.round_ce(41 * MS, 10, 10 * MS);
+        several.round(51 * MS, 10, 10 * MS);
+        assert!(several.bbr.inflight_shortterm < cut);
+    }
+
+    /// CE during ProbeRTT neither raises its window nor delays its exit.
+    #[test]
+    fn probe_rtt_holds_on_ce() {
+        let run = |ce: bool| {
+            let mut sim = probing_rtt();
+            let window = sim.bbr.window();
+            match ce {
+                true => sim.round_ce(20 * MS, 4, 10 * MS),
+                false => sim.round(20 * MS, 4, 10 * MS),
+            }
+            assert!(sim.bbr.window() <= window);
+            let mut now = 30 * MS;
+            while sim.bbr.state == BbrState::ProbeRtt {
+                sim.round(now, 4, 10 * MS);
+                now += 10 * MS;
+                assert!(now < 1000 * MS, "ProbeRTT never ended");
+            }
+            assert_eq!(sim.bbr.state, BbrState::ProbeBw(ProbeBwSubstate::Cruise));
+            now
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    /// CE marks that end Startup in a recovery episode a loss began are not undone when that
+    /// loss is declared spurious. The marks add no lost bytes.
+    #[test]
+    fn ce_with_loss_survives_spurious_undo() {
+        let mut sim = scripted();
+        sim.round(0, 10, 10 * MS);
+        let first = sim.pn;
+        sim.send(10 * MS, 20);
+        sim.lose(15 * MS, first);
+        sim.ack_ce(20 * MS, first + 1..sim.pn);
+        sim.round_ce(21 * MS, 20, 10 * MS);
+        sim.round(32 * MS, 20, 10 * MS);
+        assert_ne!(sim.bbr.state, BbrState::Startup);
+        assert_eq!(sim.bbr.lost, PACKET as u64);
+        let (window, bound) = (sim.bbr.window(), sim.bbr.inflight_longterm);
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_ne!(sim.bbr.state, BbrState::Startup);
+        assert!(sim.bbr.full_bw_reached);
+        assert_eq!(sim.bbr.window(), window);
+        assert_eq!(sim.bbr.inflight_longterm, bound);
+    }
+
+    /// A 10 Mbit/s link with a 20ms RTT, a 25,000-byte BDP.
+    const LINK_BW: f64 = 1_250_000.0;
+    const LINK_RTT: u64 = 20 * MS;
+
+    /// Runs `sim` until `until_ns`, returning the bytes delivered meanwhile.
+    fn run_until(sim: &mut Sim, until_ns: u64) -> u64 {
+        let start = sim.bbr.delivered;
+        sim.run(
+            10_000_000,
+            |_| ControlFlow::Continue(()),
+            |_, now_ns, _, _| match now_ns >= until_ns {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            },
+        );
+        sim.bbr.delivered - start
+    }
+
+    /// A bottleneck that marks CE above 5ms of queue, a quarter of the RTT, holds a shorter
+    /// queue than the unmarked control at nearly the same goodput. Once marking stops, the flow
+    /// regains the control's rate.
+    #[test]
+    fn sustained_ce_bounds_the_queue_and_recovers() {
+        const SEC: u64 = 1_000_000_000;
+        let config = || Bbr3Config {
+            probe_rng_seed: Some([7; 16]),
+            ..Bbr3Config::default()
+        };
+        let mut control = Sim::new(config(), 1200, LINK_BW, LINK_RTT);
+        let mut marked = Sim::new(config(), 1200, LINK_BW, LINK_RTT);
+        marked.ce_above_ns = Some(5 * MS);
+
+        // Startup and its drain.
+        run_until(&mut control, SEC);
+        run_until(&mut marked, SEC);
+        control.max_queue_ns = 0;
+        marked.max_queue_ns = 0;
+
+        let control_bytes = run_until(&mut control, 11 * SEC);
+        let marked_bytes = run_until(&mut marked, 11 * SEC);
+        // Measured at 19ms for the control and 11ms marked.
+        assert!(control.bbr.recovery_start_time.is_none());
+        assert!(marked.bbr.recovery_start_time.is_some());
+        assert!(marked.max_queue_ns * 4 < control.max_queue_ns * 3);
+        assert!(marked_bytes as f64 > 0.9 * control_bytes as f64);
+
+        marked.ce_above_ns = None;
+        run_until(&mut control, 21 * SEC);
+        run_until(&mut marked, 21 * SEC);
+        assert!(marked.bbr.max_bw > 0.9 * control.bbr.max_bw);
+        assert_eq!(marked.bbr.inflight_shortterm, u64::MAX);
+    }
+
+    /// A controller that wraps BBR and forwards the deprecated pn-only callbacks still drives it:
+    /// the packets are tracked as Data packets, and their ACK and loss resolve them.
+    #[test]
+    #[allow(deprecated)]
+    fn deprecated_callbacks_still_drive_bbr() {
+        let mut bbr = Bbr3::new(Arc::new(Bbr3Config::default()), 1200);
+        let rtt = RttEstimator::new(Duration::from_millis(10));
+        let start = Instant::now();
+        let acked = start + Duration::from_millis(10);
+        let controller: &mut dyn Controller = &mut bbr;
+        controller.on_packet_sent(start, 1200, 0);
+        controller.on_packet_sent(start, 1200, 1);
+        controller.on_ack(acked, start, 1200, 0, false, &rtt);
+        controller.on_packet_lost(1200, 1, acked);
+        controller.on_end_acks(acked, 0, false, Some(0));
+        assert_eq!(bbr.delivered, 1200);
+        assert_eq!(bbr.lost, 1200);
+    }
+
+    /// A bulk flow keeps its bandwidth estimate through ProbeBW_CRUISE.
+    ///
+    /// CRUISE paces at `max_bw` less the 1% margin, so its samples sit just below the estimate.
+    /// The max-bw filter spans two probe cycles and advances once per cycle, so those samples
+    /// must not pull `max_bw` down before the next probe.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.6>
+    #[test]
+    fn bulk_max_bw_holds_through_probe_cruise() {
+        const MSS: u64 = 1200;
+        /// 100 Mbit/s
+        const BW: f64 = 12_500_000.0;
+        const RTT_NS: u64 = 40_000_000;
+
+        let config = Bbr3Config {
+            probe_rng_seed: Some([7; 16]),
+            ..Bbr3Config::default()
+        };
+        let mut sim = Sim::new(config, MSS, BW, RTT_NS);
+        let mut probed_up = false;
+        let mut cruise_entry_cycle = None;
+        let mut lowest_cruise_max_bw = f64::INFINITY;
+        let mut cruise_acks = 0u64;
+        sim.run(
+            2_000_000,
+            |_| ControlFlow::Continue(()),
+            |bbr, _now_ns, _inflight, _pn| {
+                match bbr.state {
+                    BbrState::ProbeBw(ProbeBwSubstate::Up) => probed_up = true,
+                    BbrState::ProbeBw(ProbeBwSubstate::Cruise) if probed_up => {
+                        cruise_entry_cycle.get_or_insert(bbr.cycle_count);
+                        lowest_cruise_max_bw = lowest_cruise_max_bw.min(bbr.max_bw);
+                        cruise_acks += 1;
+                    }
+                    _ if cruise_entry_cycle.is_some() => return ControlFlow::Break(()),
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+        );
+
+        let entry_cycle = cruise_entry_cycle.expect("never cruised after a probe");
+        assert!(
+            cruise_acks > 1000,
+            "cruise too short to test: {cruise_acks} ACKs"
+        );
+        assert!(
+            sim.bbr.cycle_count <= entry_cycle + 1,
+            "max-bw filter advanced {} times in one CRUISE (max_bw fell to {:.3} of the \
+             bottleneck)",
+            sim.bbr.cycle_count - entry_cycle,
+            lowest_cruise_max_bw / BW
+        );
+        assert!(
+            lowest_cruise_max_bw >= 0.98 * BW,
+            "max_bw decayed to {lowest_cruise_max_bw} ({:.3} of the bottleneck) in CRUISE",
+            lowest_cruise_max_bw / BW
+        );
+    }
+
+    /// A recovery episode is undone at most once, and a spurious event with no episode to undo
+    /// restores nothing.
+    #[test]
+    fn undo_restores_an_episode_once() {
+        let mut sim = probed();
+        sim.bbr.start_probe_bw_up();
+        sim.bbr.check_probe_loss = true;
+        sim.bbr.inflight_longterm = 200 * 1200;
+        let first = sim.pn;
+        sim.send(20 * MS, 100);
+        sim.ack_with_losses(40 * MS, first + 3..first + 100, first..first + 3, false);
+        assert!(sim.bbr.inflight_longterm < 200 * 1200);
+
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.inflight_longterm, 200 * 1200);
+
+        // Later congestion cuts the bound without a new episode; a stray spurious event must
+        // not bring back the snapshot.
+        sim.bbr.inflight_longterm = 7000;
+        sim.bbr.on_spurious_congestion_event();
+        assert_eq!(sim.bbr.inflight_longterm, 7000);
+    }
+
+    /// Reno coexistence ends the wait for the next probe after as many rounds as the BDP holds
+    /// packets, when that comes before the wall-clock wait. The draft compares the BDP in bytes
+    /// with a round count, which would always wait the full 63 rounds.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.3.3.8>
+    #[test]
+    fn reno_coexistence_bounds_the_probe_wait_in_rounds() {
+        let mut sim = scripted();
+        // 10 packets per 10ms round: a 10-packet BDP.
+        sim.round(0, 10, 10 * MS);
+        sim.bbr.full_bw_reached = true;
+        sim.bbr.enter_probe_bw(sim.at(10 * MS));
+        let reno_rounds = sim.bbr.target_inflight() / 1200;
+        assert_eq!(reno_rounds, 10);
+
+        let mut now = 10 * MS;
+        while sim.bbr.state != BbrState::ProbeBw(ProbeBwSubstate::Refill) {
+            sim.round(now, 10, 10 * MS);
+            now += 10 * MS;
+            assert!(
+                now < 500 * MS,
+                "no probe after {} rounds",
+                (now - 10 * MS) / (10 * MS)
+            );
+        }
+        assert_eq!(sim.bbr.rounds_since_bw_probe, reno_rounds);
+        assert!(Duration::from_nanos(now - 10 * MS) < sim.bbr.bw_probe_wait);
+    }
+
+    /// With the QUIC ACK frequency extension, the offload budget adds what the peer may hold
+    /// back before it acknowledges: the smaller of its ack-eliciting threshold and the requested
+    /// max_ack_delay at max_bw.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.8>
+    #[test]
+    fn offload_budget_follows_ack_frequency() {
+        let mut sim = scripted();
+        // 1.2 MB/s.
+        sim.round(0, 10, 10 * MS);
+        assert_eq!(sim.bbr.max_bw, 1_200_000.0);
+        let quantum = sim.bbr.send_quantum;
+
+        // 25ms at 1.2 MB/s is 30,000 bytes, more than 10 packets.
+        sim.bbr
+            .on_ack_frequency_update(10, Duration::from_millis(25));
+        sim.bbr.update_offload_budget();
+        assert_eq!(sim.bbr.offload_budget, quantum + 10 * 1200);
+
+        // 5ms at 1.2 MB/s is 6000 bytes, fewer than 100 packets.
+        sim.bbr
+            .on_ack_frequency_update(100, Duration::from_millis(5));
+        sim.bbr.update_offload_budget();
+        assert_eq!(sim.bbr.offload_budget, quantum + 6000);
+    }
+
+    /// InflightAtLoss finds where inside a lost aggregate the loss rate crossed LossThresh.
+    /// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-5.5.10.2>
+    #[test]
+    fn inflight_at_loss_interpolates_within_the_lost_packet() {
+        // A 12,000-byte aggregate was lost, with 120,000 bytes in flight once it was sent and
+        // nothing lost before it.
+        let sample = InflightSample {
+            tx_in_flight: 120_000,
+            lost: 12_000,
+            is_app_limited: false,
+        };
+        assert!(sample.is_too_high());
+        // 2% of the 108,000 bytes before it may be lost, so the loss rate crossed the threshold
+        // 2160 / 0.98 bytes into the aggregate.
+        assert_eq!(sample.inflight_at_loss(12_000), 110_204);
+
+        // When the loss before a 1200-byte packet already exceeded the threshold, the bound
+        // falls below the inflight before it: 8800 bytes were lost where 1976 were allowed.
+        let sample = InflightSample {
+            tx_in_flight: 100_000,
+            lost: 10_000,
+            is_app_limited: false,
+        };
+        assert_eq!(sample.inflight_at_loss(1200), 91_836);
     }
 }

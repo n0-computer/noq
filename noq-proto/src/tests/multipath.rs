@@ -12,7 +12,11 @@ use crate::connection::timer::{PathTimer, Timer};
 use crate::{
     ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
     LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
-    ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
+    ServerConfig,
+    Side::*,
+    TransportConfig,
+    cid_queue::CidQueue,
+    congestion::{Bbr3Config, ControllerFactory, PacketId, Space},
 };
 use crate::{
     ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamAffinity, StreamEvent,
@@ -23,6 +27,7 @@ use super::util::{
     ConnPair, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
     server_config, subscribe,
 };
+use super::{PacketEvent, PacketRecorderFactory, check_packet_identity};
 
 const MAX_PATHS: u32 = 3;
 
@@ -2726,5 +2731,94 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
     assert_ne!(discarded_stats.cwnd, 0);
     assert_ne!(discarded_stats.current_mtu, 0);
 
+    Ok(())
+}
+
+/// Each path numbers its application data from zero under a controller of its own, so a
+/// callback must reach the controller that sent the packet, with that packet's send time.
+#[test]
+fn congestion_callbacks_stay_on_the_sending_path() -> TestResult {
+    let _guard = subscribe();
+    let factory = Arc::new(PacketRecorderFactory::default());
+    let mut transport = TransportConfig::default();
+    transport.deterministic_packet_numbers(true);
+    transport.congestion_controller_factory(factory.clone());
+    let mut pair = ConnPair::builder()
+        .with_transport_cfg(transport)
+        .enable_multipath()
+        .connect();
+
+    let server_addr = pair.routes.public_server_addr();
+    let path1 = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    let s = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, s).write(&[42; 64 * 1024]).unwrap();
+    pair.drive();
+    assert!(pair.path_status(Client, path1).is_ok());
+
+    let logs = factory.logs.lock().unwrap().clone();
+    assert_eq!(logs.len(), 4, "one controller per path per side");
+    let data_0_acked = logs
+        .iter()
+        .map(check_packet_identity)
+        .filter(|events| {
+            events.iter().any(|e| {
+                matches!(e, PacketEvent::Acked { packet, .. }
+                    if *packet == PacketId { space: Space::Data, number: 0 })
+            })
+        })
+        .count();
+    assert_eq!(
+        data_0_acked, 4,
+        "every path controller resolves its own Data 0"
+    );
+    Ok(())
+}
+
+/// Every path, including one opened after the handshake, paces Startup from its own measured
+/// RTT rather than the 1ms estimate its controller starts with. The transport records each RTT
+/// sample only after the per-packet ACK callbacks.
+#[test]
+fn paths_pace_startup_from_measured_rtt() -> TestResult {
+    let _guard = subscribe();
+    let mut bbr3 = Bbr3Config::default();
+    bbr3.probe_rng_seed([3; 16]);
+    let factory = Arc::new(bbr3);
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(factory.clone());
+    let mut pair = ConnPair::builder()
+        .with_transport_cfg(transport)
+        .with_latency(Duration::from_millis(5))
+        .enable_multipath()
+        .connect();
+
+    let server_addr = pair.routes.public_server_addr();
+    let path1 = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+
+    // The 10ms RTT gives a tenth of the 1ms placeholder rate. Half leaves room for Startup's
+    // bandwidth growth while staying far from the placeholder.
+    let initial = factory
+        .build(pair.time, 1200)
+        .metrics()
+        .pacing_rate
+        .unwrap();
+    for path in [PathId::ZERO, path1] {
+        let pacing = pair
+            .congestion_state(Client, path)
+            .unwrap()
+            .metrics()
+            .pacing_rate
+            .unwrap();
+        assert!(pacing < initial / 2, "{path:?} paces at {pacing} B/s");
+    }
     Ok(())
 }
