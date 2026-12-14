@@ -73,6 +73,15 @@ impl MtuDiscovery {
             .and_then(|state| state.poll_transmit(now, self.current_mtu, next_pn))
     }
 
+    /// Returns whether [`Self::poll_transmit`] may return a probe, without changing any state.
+    ///
+    /// Never `false` when a probe is due, but may be `true` when none is.
+    pub(crate) fn may_probe(&self, now: Instant) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.may_probe(now))
+    }
+
     /// Notifies the [`MtuDiscovery`] that the peer's `max_udp_payload_size` transport parameter has
     /// been received
     pub(crate) fn on_peer_max_udp_payload_size_received(&mut self, peer_max_udp_payload_size: u16) {
@@ -177,6 +186,15 @@ impl EnabledMtuDiscovery {
             phase: Phase::Initial,
             peer_max_udp_payload_size: MAX_UDP_PAYLOAD,
             config,
+        }
+    }
+
+    /// Returns whether [`Self::poll_transmit`] may return a probe.
+    fn may_probe(&self, now: Instant) -> bool {
+        match &self.phase {
+            Phase::Initial => true,
+            Phase::Searching(state) => state.in_flight_probe.is_none(),
+            Phase::Complete(next_activation) => now >= *next_activation,
         }
     }
 
@@ -662,6 +680,31 @@ mod tests {
         } else {
             panic!("Unexpected MTUD phase!");
         }
+    }
+
+    #[test]
+    fn may_probe_holds_whenever_a_probe_is_due() {
+        let mut config = MtuDiscoveryConfig::default();
+        config.upper_bound(9_000);
+        let mut mtud = MtuDiscovery::new(1_200, 1_200, None, config);
+        let now = Instant::now();
+        for pn in 1..100 {
+            let may_probe = mtud.may_probe(now);
+            let Some(size) = mtud.poll_transmit(now, pn) else {
+                continue;
+            };
+            assert!(may_probe);
+            assert!(!mtud.may_probe(now));
+            if size <= 1_500 {
+                mtud.on_acked(SpaceKind::Data, pn, size);
+            } else {
+                mtud.on_probe_lost();
+            }
+        }
+        assert!(completed(&mtud));
+        assert!(!mtud.may_probe(now));
+        assert!(mtud.may_probe(now + Duration::from_secs(600)));
+        assert!(!MtuDiscovery::disabled(1_200, 1_200).may_probe(now));
     }
 
     #[test]

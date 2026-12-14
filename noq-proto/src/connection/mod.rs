@@ -1178,7 +1178,9 @@ impl Connection {
             // Try MTU probing now
             let mut next_path_id = self.paths.first_entry().map(|e| *e.key());
             while let Some(path_id) = next_path_id {
-                if route(self.path_data(path_id).network_path).is_some()
+                // Routing comes after the cheap check, as most rounds end here with no probe due.
+                if self.path_data(path_id).mtud.may_probe(now)
+                    && route(self.path_data(path_id).network_path).is_some()
                     && let Some(transmit) = self.poll_transmit_mtu_probe(now, buf, path_id)
                 {
                     #[cfg(test)]
