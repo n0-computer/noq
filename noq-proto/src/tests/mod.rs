@@ -4171,7 +4171,13 @@ fn stream_gso() {
 fn datagram_gso() {
     let _guard = subscribe();
     let mut pair = Pair::default();
-    let (client_ch, _) = pair.connect();
+    let (client_ch, server_ch) = pair.connect();
+
+    // The client sends its ACK now, so none rides on the datagrams below.
+    pair.server_datagrams(server_ch)
+        .send(Bytes::new(), false)
+        .unwrap();
+    pair.drive();
 
     let initial_transmit_count = pair.client_conn_mut(client_ch).stats().transmits_tx;
     let initial_bytes = pair.client_conn_mut(client_ch).stats().udp_tx.bytes;
@@ -4710,6 +4716,43 @@ fn network_change_single_path_recovery() {
         Ok(Some(chunk)) if chunk.bytes == MSG
     );
     let _ = chunks.finalize();
+}
+
+#[test]
+fn ack_bundled_with_datagrams() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+
+    // The server's reply should carry the ACK for the client's datagram.
+    pair.client_datagrams(client_ch)
+        .send(vec![0; 1].into(), false)
+        .unwrap();
+    pair.drive_client();
+    pair.drive_server();
+
+    let acks_before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+    let datagrams_before = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
+
+    pair.server_datagrams(server_ch)
+        .send(vec![0; 1].into(), false)
+        .unwrap();
+    pair.drive_server();
+
+    let acks_after = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
+    assert_eq!(acks_after, acks_before + 1, "ACK not bundled with DATAGRAM");
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().udp_tx.datagrams,
+        datagrams_before + 1,
+        "bundled ACK took a packet of its own"
+    );
+
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().frame_tx.acks,
+        acks_after,
+        "ACK sent again after being bundled"
+    );
 }
 
 /// Verify that dropping oversized datagrams will trigger a DatagramsUnblocked event.

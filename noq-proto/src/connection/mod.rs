@@ -28,6 +28,7 @@ use crate::{
     MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
     TransportError, TransportErrorCode, VarInt,
     cid_queue::CidQueue,
+    coding::Encodable,
     config::{ServerConfig, TransportConfig},
     congestion::{Controller, PacketId},
     connection::{
@@ -1786,10 +1787,17 @@ impl Connection {
             }
 
             for path_id in builder.sent_frames().largest_acked.keys() {
+                // The packet carrying these ACKs is ack-eliciting, so give the peer time to
+                // acknowledge it before bundling the next ACK, unless new packets arrive.
+                let rebundle_after = self
+                    .path(*path_id)
+                    .map_or(Duration::ZERO, |path| path.rtt.get())
+                    + self.ack_frequency.peer_max_ack_delay
+                    + TIMER_GRANULARITY;
                 self.spaces[space_id]
                     .for_path(*path_id)
                     .pending_acks
-                    .acks_sent();
+                    .acks_sent(now, rebundle_after);
                 self.timers.stop(
                     Timer::PerPath(*path_id, PathTimer::MaxAckDelay),
                     self.qlog.with_time(now),
@@ -6705,9 +6713,40 @@ impl Connection {
                 scheduling_info.status_allows_data,
             );
         }
+
+        // ACKs not yet due ride along in the space left by other frames, at most about once
+        // per RTT per path. One that enlarges the first segment of a GSO batch pads the
+        // batch's other segments to the same size.
+        let sent = builder.sent_frames();
+        let has_other_frames = !sent.stream_frames.is_empty()
+            || !sent.retransmits.is_empty(&self.streams)
+            || sent.non_retransmits;
+        if has_other_frames
+            && !scheduling_info.is_abandoned
+            && scheduling_info.can_send_data
+            && scheduling_info.status_allows_data
+        {
+            for (path_id, pns) in space.number_spaces.iter_mut() {
+                if pns.pending_acks.can_bundle(now)
+                    && !builder.sent_frames().largest_acked.contains_key(path_id)
+                {
+                    Self::populate_acks(
+                        now,
+                        self.receiving_ecn,
+                        *path_id,
+                        space_id,
+                        pns,
+                        is_multipath_negotiated,
+                        builder,
+                        stats,
+                        space_has_keys,
+                    );
+                }
+            }
+        }
     }
 
-    /// Write pending ACKs into a buffer
+    /// Writes pending ACKs into a buffer if they fit, and skips them otherwise
     fn populate_acks<'a, 'b>(
         now: Instant,
         receiving_ecn: bool,
@@ -6746,14 +6785,18 @@ impl Connection {
         let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
         let delay = delay_micros >> ack_delay_exp.into_inner();
 
-        if is_multipath_negotiated && space_id == SpaceId::Data {
-            if !ranges.is_empty() {
-                let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
-                builder.write_frame(frame, stats);
-            }
-        } else {
-            builder.write_frame(frame::Ack::encoder(delay, ranges, ecn), stats);
+        let frame: frame::EncodableFrame<'_> =
+            if is_multipath_negotiated && space_id == SpaceId::Data {
+                frame::PathAck::encoder(path_id, delay, ranges, ecn).into()
+            } else {
+                frame::Ack::encoder(delay, ranges, ecn).into()
+            };
+        let mut encoded = Vec::new();
+        frame.encode(&mut encoded);
+        if encoded.len() > builder.frame_space_remaining() {
+            return;
         }
+        builder.write_frame(frame, stats);
     }
 
     fn close_common(&mut self) {
