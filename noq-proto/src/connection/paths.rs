@@ -952,10 +952,6 @@ impl PathResponses {
             .last()
             .is_some_and(|response| response.network_path == network_path)
     }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
 }
 
 #[derive(Copy, Clone, Debug)]
