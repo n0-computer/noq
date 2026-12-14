@@ -3002,7 +3002,7 @@ fn datagram_recv_buffer_overflow() {
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     assert_eq!(
         pair.client_conn_mut(client_ch).datagrams().max_size(),
-        Some(WINDOW - Datagram::SIZE_BOUND)
+        Some(WINDOW - size_of::<Datagram>() + 1 - Datagram::SIZE_BOUND)
     );
 
     const DATA1: &[u8] = &[0xAB; (PAYLOAD_WINDOW / 3) + 1];
@@ -6024,4 +6024,112 @@ fn close_in_first_packet_drains_after_close_timer() {
     assert!(deadline > now);
     conn.handle_timeout(deadline);
     assert!(conn.is_drained());
+}
+
+#[test]
+fn advertised_datagram_space_preserves_queued_packets() {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder();
+    builder.client_transport_cfg.datagram_send_buffer_size = 256;
+    let mut pair = builder.connect();
+    let first = Bytes::from(vec![0xA0; 64]);
+    let second = Bytes::from(vec![0xB0; 64]);
+    assert_eq!(
+        pair.datagrams(Client)
+            .send_many(&[first.clone(), second.clone()], false)
+            .unwrap(),
+        2
+    );
+    let space = pair.datagrams(Client).send_buffer_space();
+    assert!(space > 0);
+    let last = Bytes::from(vec![0xC0; space]);
+    pair.datagrams(Client).send(last.clone(), true).unwrap();
+    pair.drive();
+    let mut out = vec![Bytes::new(); 3];
+    assert_eq!(pair.datagrams(Server).recv_many(&mut out), 3);
+    assert_eq!(out, vec![first, second, last]);
+}
+
+#[test]
+fn datagram_send_admits_exactly_send_buffer_space() {
+    let _guard = subscribe();
+    const SEND_BUFFER_SIZE: usize = 256;
+    let mut builder = ConnPair::builder();
+    builder.client_transport_cfg.datagram_send_buffer_size = SEND_BUFFER_SIZE;
+    let mut pair = builder.connect();
+
+    let space = pair.datagrams(Client).send_buffer_space();
+    assert_eq!(space, SEND_BUFFER_SIZE - size_of::<Datagram>());
+    for drop in [false, true] {
+        assert_matches!(
+            pair.datagrams(Client).send(vec![0; space + 1].into(), drop),
+            Err(SendDatagramError::TooLarge)
+        );
+        assert_matches!(
+            pair.datagrams(Client)
+                .send_many(&[vec![0; space + 1].into()], drop),
+            Err(SendDatagramError::TooLarge)
+        );
+    }
+
+    pair.datagrams(Client)
+        .send(vec![0xA0; 64].into(), false)
+        .unwrap();
+    let space = pair.datagrams(Client).send_buffer_space();
+    assert_matches!(
+        pair.datagrams(Client)
+            .send(vec![0; space + 1].into(), false),
+        Err(SendDatagramError::Blocked(_))
+    );
+    assert_eq!(
+        pair.datagrams(Client)
+            .send_many(&[vec![0; space + 1].into()], false)
+            .unwrap(),
+        0
+    );
+    pair.datagrams(Client)
+        .send(vec![0; space].into(), false)
+        .unwrap();
+    assert_eq!(pair.datagrams(Client).send_buffer_space(), 0);
+}
+
+#[test]
+fn max_size_datagram_fits_small_receive_buffer() {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder();
+    builder.server_transport_cfg.datagram_receive_buffer_size = Some(200);
+    let mut pair = builder.connect();
+    let max = pair.datagrams(Client).max_size().unwrap();
+    let data = Bytes::from(vec![0xAB; max]);
+    pair.datagrams(Client).send(data.clone(), false).unwrap();
+    pair.drive();
+    assert_matches!(pair.poll(Server), Some(Event::DatagramReceived));
+    assert_eq!(pair.datagrams(Server).recv(), Some(data));
+}
+
+#[test]
+fn tiny_receive_buffer_disables_sending() {
+    let _guard = subscribe();
+    for size in [0, size_of::<Datagram>() - 1, size_of::<Datagram>()] {
+        let mut builder = ConnPair::builder();
+        builder.server_transport_cfg.datagram_receive_buffer_size = Some(size);
+        let mut pair = builder.connect();
+        assert_eq!(pair.datagrams(Client).max_size(), None);
+        assert_matches!(
+            pair.datagrams(Client).send(Bytes::new(), false),
+            Err(SendDatagramError::UnsupportedByPeer)
+        );
+    }
+
+    // At the exact threshold where `max_datagram_frame_size == Datagram::SIZE_BOUND`,
+    // an empty datagram is accepted and delivered.
+    let mut builder = ConnPair::builder();
+    builder.server_transport_cfg.datagram_receive_buffer_size =
+        Some(size_of::<Datagram>() + Datagram::SIZE_BOUND - 1);
+    let mut pair = builder.connect();
+    assert_eq!(pair.datagrams(Client).max_size(), Some(0));
+    pair.datagrams(Client).send(Bytes::new(), false).unwrap();
+    pair.drive();
+    assert_matches!(pair.poll(Server), Some(Event::DatagramReceived));
+    assert_eq!(pair.datagrams(Server).recv(), Some(Bytes::new()));
 }
