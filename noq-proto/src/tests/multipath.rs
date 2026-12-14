@@ -228,11 +228,9 @@ fn multipath_cid_rotation() {
     let initial_batch: u64 = (MAX_PATHS - 1) as u64 * CidQueue::LEN as u64;
     // Each round expires all CIDs, so they all get re-issued.
     let each_round: u64 = MAX_PATHS as u64 * CidQueue::LEN as u64;
-    // The final round only pushes one set of CIDs with expires_before, the round is not run
-    // to completion to wait for the expiry messages from the client.
-    let final_round: u64 = MAX_PATHS as u64;
-    let path_new_cids = initial_batch + (round - 2) * each_round + final_round;
-    debug_assert_eq!(path_new_cids, 73);
+    // Connecting ends max_ack_delay after the CIDs were issued, so each window rotates fully.
+    let path_new_cids = initial_batch + (round - 1) * each_round;
+    debug_assert_eq!(path_new_cids, 85);
     assert_eq!(stats.frame_tx.path_new_connection_id, path_new_cids);
 
     // We don't retire any CIDs before multipath is negotiated.
@@ -251,9 +249,9 @@ fn multipath_cid_rotation() {
     );
     assert_eq!(stats.frame_rx.retire_connection_id, 0);
 
-    // Test stops before last batch of retirements is sent.
-    let path_retire_cids = MAX_PATHS as u64 * CidQueue::LEN as u64 * (round - 2);
-    debug_assert_eq!(path_retire_cids, 60);
+    // Every rotation completes inside its window, retirements included.
+    let path_retire_cids = MAX_PATHS as u64 * CidQueue::LEN as u64 * (round - 1);
+    debug_assert_eq!(path_retire_cids, 75);
     assert_eq!(stats.frame_rx.path_retire_connection_id, path_retire_cids);
 }
 
@@ -2517,14 +2515,29 @@ fn path_open_challenge_lost() -> TestResult {
     info!("dropping client's packet");
     pair.server.inbound.clear();
 
+    // A PTO probe may come first, because path 1 starts from an RTT sample with ACK delay.
+    let next_challenge = |pair: &mut ConnPair, count: u64| {
+        loop {
+            pair.time = pair
+                .client
+                .next_wakeup()
+                .expect("couldn't drive client forward");
+            info!("advancing to {:?} for client", pair.time - pair.epoch);
+            pair.drive_client();
+            let sent = pair
+                .path_stats(Client, path_id)
+                .unwrap()
+                .frame_tx
+                .path_challenge;
+            if sent == count {
+                return pair.time;
+            }
+            pair.server.inbound.clear();
+        }
+    };
+
     // Drop the 2nd PATH_CHALLENGE
-    pair.time = pair
-        .client
-        .next_wakeup()
-        .expect("couldn't drive client forward");
-    info!("advancing to {:?} for client", pair.time - pair.epoch);
-    let second_challenge = pair.time;
-    pair.drive_client();
+    let second_challenge = next_challenge(&mut pair, 2);
     let client_stats = pair.path_stats(Client, path_id).unwrap();
     assert_eq!(client_stats.frame_tx.path_challenge, 2);
     assert!(pair.path_stats(Server, path_id).is_none());
@@ -2532,13 +2545,7 @@ fn path_open_challenge_lost() -> TestResult {
     pair.server.inbound.clear();
 
     // Send the 3rd PATH_CHALLENGE
-    pair.time = pair
-        .client
-        .next_wakeup()
-        .expect("couldn't drive client forward");
-    info!("advancing to {:?} for client", pair.time - pair.epoch);
-    let third_challenge = pair.time;
-    pair.drive_client();
+    let third_challenge = next_challenge(&mut pair, 3);
     let client_stats = pair.path_stats(Client, path_id).unwrap();
     assert_eq!(client_stats.frame_tx.path_challenge, 3);
     assert!(pair.path_stats(Server, path_id).is_none());

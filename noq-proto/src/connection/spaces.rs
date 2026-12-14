@@ -1164,6 +1164,8 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
+    /// The time from which pending ACKs ride along in packets sent for other frames.
+    next_bundle: Option<Instant>,
 }
 
 impl PendingAcks {
@@ -1179,6 +1181,7 @@ impl PendingAcks {
             largest_packet: Default::default(),
             largest_ack_eliciting_packet: Default::default(),
             largest_acked: Default::default(),
+            next_bundle: None,
         }
     }
 
@@ -1210,6 +1213,11 @@ impl PendingAcks {
     /// [`Connection::space_can_send`]: super::Connection::space_can_send
     pub(super) fn can_send(&self) -> bool {
         self.immediate_ack_required && !self.ranges.is_empty()
+    }
+
+    /// Whether ACK frames can ride along in a packet that is sent for other frames.
+    pub(super) fn can_bundle(&self, now: Instant) -> bool {
+        !self.ranges.is_empty() && self.next_bundle.is_some_and(|at| at <= now)
     }
 
     /// Returns the delay since the packet with the largest packet number was received
@@ -1253,6 +1261,7 @@ impl PendingAcks {
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
             self.earliest_ack_eliciting_since_last_ack_sent = Some(now);
+            self.next_bundle = Some(now);
             return true;
         }
 
@@ -1299,7 +1308,7 @@ impl PendingAcks {
     /// Should be called whenever ACKs have been sent
     ///
     /// This will suppress sending further ACKs until additional ACK eliciting frames arrive
-    pub(super) fn acks_sent(&mut self) {
+    pub(super) fn acks_sent(&mut self, now: Instant, rebundle_after: Duration) {
         // It is possible (though unlikely) that the ACKs we just sent do not cover all the
         // ACK-eliciting packets we have received (e.g. if there is not enough room in the packet to
         // fit all the ranges). To keep things simple, however, we assume they do. If there are
@@ -1314,6 +1323,7 @@ impl PendingAcks {
         self.non_ack_eliciting_since_last_ack_sent = 0;
         self.earliest_ack_eliciting_since_last_ack_sent = None;
         self.largest_acked = self.largest_ack_eliciting_packet;
+        self.next_bundle = Some(now + rebundle_after);
     }
 
     /// Insert one packet that needs to be acknowledged
