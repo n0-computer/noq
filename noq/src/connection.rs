@@ -1659,20 +1659,34 @@ impl State {
             }
         }
 
+        // A single socket's limit is read once per round, not for every path.
+        let single_max_segments = self
+            .sender
+            .single_max_transmit_segments()
+            .map(|max| max.min(MAX_TRANSMIT_SEGMENTS));
         loop {
             self.send_buffer.clear();
-            let (sender, blocked) = (&mut self.sender, &self.blocked_transmits);
-            let Some(t) =
-                self.inner
-                    .poll_transmit_routed(now, &mut self.send_buffer, &mut |path| {
-                        let (socket, max_segments) =
-                            sender.route(path.remote(), path.local_ip())?;
-                        if blocked.iter().any(|b| b.socket == socket) {
-                            return None;
-                        }
-                        Some(max_segments.min(MAX_TRANSMIT_SEGMENTS))
-                    })
-            else {
+            let t = match single_max_segments {
+                // The blocked transmit holds up everything, as there is no other socket.
+                Some(_) if !self.blocked_transmits.is_empty() => None,
+                Some(max_segments) => {
+                    self.inner
+                        .poll_transmit(now, max_segments, &mut self.send_buffer)
+                }
+                None => {
+                    let (sender, blocked) = (&mut self.sender, &self.blocked_transmits);
+                    self.inner
+                        .poll_transmit_routed(now, &mut self.send_buffer, &mut |path| {
+                            let (socket, max_segments) =
+                                sender.route(path.remote(), path.local_ip())?;
+                            if blocked.iter().any(|b| b.socket == socket) {
+                                return None;
+                            }
+                            Some(max_segments.min(MAX_TRANSMIT_SEGMENTS))
+                        })
+                }
+            };
+            let Some(t) = t else {
                 break;
             };
             transmits += match t.segment_size {

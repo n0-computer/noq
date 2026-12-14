@@ -57,6 +57,15 @@ impl ConnectionSender {
         }
     }
 
+    /// Returns the segment limit of a single-socket endpoint's sender, or `None` for an
+    /// endpoint with multiple sockets
+    pub(crate) fn single_max_transmit_segments(&self) -> Option<NonZeroUsize> {
+        match self {
+            Self::Single(sender) => Some(sender.max_transmit_segments()),
+            Self::Multi { .. } => None,
+        }
+    }
+
     /// Returns the socket for a destination and the segment limit of its sender
     ///
     /// Creates the socket's sender on first use. Returns `None` if no route matches.
