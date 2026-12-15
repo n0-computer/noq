@@ -28,7 +28,6 @@ use crate::{
     MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
     TransportError, TransportErrorCode, VarInt,
     cid_queue::CidQueue,
-    coding::Encodable,
     config::{ServerConfig, TransportConfig},
     congestion::Controller,
     connection::{
@@ -1692,6 +1691,7 @@ impl Connection {
                         &mut builder,
                         &mut self.path_stats.get_mut(*path_id).frame_tx,
                         self.crypto_state.has_keys(space_id.encryption_level()),
+                        false,
                     );
                 }
 
@@ -6213,6 +6213,7 @@ impl Connection {
                     builder,
                     stats,
                     space_has_keys,
+                    false,
                 );
             }
         }
@@ -6683,13 +6684,14 @@ impl Connection {
                         builder,
                         stats,
                         space_has_keys,
+                        true,
                     );
                 }
             }
         }
     }
 
-    /// Writes pending ACKs into a buffer if they fit, and skips them otherwise
+    /// Writes pending ACKs into a buffer, unless bundled ACKs would not fit
     fn populate_acks<'a, 'b>(
         now: Instant,
         receiving_ecn: bool,
@@ -6700,6 +6702,7 @@ impl Connection {
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
         space_has_keys: bool,
+        is_bundled: bool,
     ) {
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space_has_keys, "tried to send ACK in 0-RTT");
@@ -6728,18 +6731,19 @@ impl Connection {
         let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
         let delay = delay_micros >> ack_delay_exp.into_inner();
 
-        let frame: frame::EncodableFrame<'_> =
-            if is_multipath_negotiated && space_id == SpaceId::Data {
-                frame::PathAck::encoder(path_id, delay, ranges, ecn).into()
-            } else {
-                frame::Ack::encoder(delay, ranges, ecn).into()
-            };
-        let mut encoded = Vec::new();
-        frame.encode(&mut encoded);
-        if encoded.len() > builder.frame_space_remaining() {
-            return;
+        if is_multipath_negotiated && space_id == SpaceId::Data {
+            if !ranges.is_empty() {
+                let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
+                if !is_bundled || frame.size() <= builder.frame_space_remaining() {
+                    builder.write_frame(frame, stats);
+                }
+            }
+        } else {
+            let frame = frame::Ack::encoder(delay, ranges, ecn);
+            if !is_bundled || frame.size() <= builder.frame_space_remaining() {
+                builder.write_frame(frame, stats);
+            }
         }
-        builder.write_frame(frame, stats);
     }
 
     fn close_common(&mut self) {

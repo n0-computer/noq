@@ -1074,6 +1074,13 @@ impl<'a> PathAckEncoder<'a> {
             false => FrameType::PathAck,
         }
     }
+
+    /// Returns the encoded size of this frame.
+    pub(crate) fn size(&self) -> usize {
+        self.get_type().size()
+            + self.path_id.size()
+            + ack_fields_size(self.delay, self.ranges, self.ecn)
+    }
 }
 
 impl<'a> Encodable for PathAckEncoder<'a> {
@@ -1187,6 +1194,32 @@ impl<'a> AckEncoder<'a> {
             false => FrameType::Ack,
         }
     }
+
+    /// Returns the encoded size of this frame.
+    pub(crate) fn size(&self) -> usize {
+        self.get_type().size() + ack_fields_size(self.delay, self.ranges, self.ecn)
+    }
+}
+
+/// Returns the encoded size of the ACK fields after the frame type and path ID.
+fn ack_fields_size(delay: u64, ranges: &ArrayRangeSet, ecn: Option<&EcnCounts>) -> usize {
+    let mut rest = ranges.iter().rev();
+    let Some(first) = rest.next() else {
+        return 0;
+    };
+    let mut size = VarInt(first.end - 1).size()
+        + VarInt(delay).size()
+        + VarInt(ranges.range_count() as u64 - 1).size()
+        + VarInt(first.end - first.start - 1).size();
+    let mut prev = first.start;
+    for block in rest {
+        size += VarInt(prev - block.end - 1).size() + VarInt(block.end - block.start - 1).size();
+        prev = block.start;
+    }
+    if let Some(ecn) = ecn {
+        size += VarInt(ecn.ect0).size() + VarInt(ecn.ect1).size() + VarInt(ecn.ce).size();
+    }
+    size
 }
 
 impl<'a> Encodable for AckEncoder<'a> {
@@ -2629,6 +2662,33 @@ mod test {
                 assert_eq!(ack.ecn, None);
             }
             ref x => panic!("incorrect frame {x:?}"),
+        }
+    }
+
+    #[test]
+    fn ack_size_is_exact() {
+        const ECN: EcnCounts = EcnCounts {
+            ect0: 1 << 20,
+            ect1: 0,
+            ce: 70,
+        };
+        for range_count in [1u64, 2, 10, 100] {
+            let mut ranges = ArrayRangeSet::new();
+            for i in 0..range_count {
+                let start = i * i * 1000;
+                ranges.insert(start..start + i + 1);
+            }
+            for ecn in [None, Some(&ECN)] {
+                let ack = Ack::encoder(1 << 15, &ranges, ecn);
+                let mut buf = Vec::new();
+                ack.encode(&mut buf);
+                assert_eq!(ack.size(), buf.len());
+
+                let path_ack = PathAck::encoder(PathId(300), 5, &ranges, ecn);
+                let mut buf = Vec::new();
+                path_ack.encode(&mut buf);
+                assert_eq!(path_ack.size(), buf.len());
+            }
         }
     }
 
