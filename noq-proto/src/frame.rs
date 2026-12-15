@@ -2693,6 +2693,31 @@ mod test {
     }
 
     #[test]
+    #[allow(clippy::range_plus_one)]
+    fn ack_size_is_exact_at_max_varints() {
+        const ECN: EcnCounts = EcnCounts {
+            ect0: 1 << 61,
+            ect1: 1 << 61,
+            ce: 1 << 61,
+        };
+        let mut ranges = ArrayRangeSet::new();
+        for i in 0..64u64 {
+            ranges.insert(i << 40..(i << 40) + 1);
+            for ecn in [None, Some(&ECN)] {
+                let ack = Ack::encoder(1 << 61, &ranges, ecn);
+                let mut buf = Vec::new();
+                ack.encode(&mut buf);
+                assert_eq!(ack.size(), buf.len());
+
+                let path_ack = PathAck::encoder(PathId::MAX, 1 << 61, &ranges, ecn);
+                let mut buf = Vec::new();
+                path_ack.encode(&mut buf);
+                assert_eq!(path_ack.size(), buf.len());
+            }
+        }
+    }
+
+    #[test]
     fn ack_frequency_coding() {
         let mut buf = Vec::new();
         let original = AckFrequency {

@@ -4927,7 +4927,6 @@ fn ack_bundled_with_datagrams() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
 
-    // The server's reply should carry the ACK for the client's datagram.
     pair.client_datagrams(client_ch)
         .send(vec![0; 1].into(), false)
         .unwrap();
@@ -4948,6 +4947,16 @@ fn ack_bundled_with_datagrams() {
         pair.server_conn_mut(server_ch).stats().udp_tx.datagrams,
         datagrams_before + 1,
         "bundled ACK took a packet of its own"
+    );
+
+    pair.server_datagrams(server_ch)
+        .send(vec![0; 1].into(), false)
+        .unwrap();
+    pair.drive_server();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().frame_tx.acks,
+        acks_after,
+        "ACK bundled again before the throttle expired"
     );
 
     pair.drive();

@@ -93,6 +93,54 @@ fn path_acks() {
 }
 
 #[test]
+fn path_ack_bundled_with_datagram() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    pair.set_path_status(Client, PathId::ZERO, PathStatus::Backup)?;
+    let server_addr = pair.routes.public_server_addr();
+    let path_1 = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+
+    let client_path_1 = pair.conn_mut(Client).path_stats(path_1).unwrap();
+    pair.datagrams(Client).send(vec![0; 1].into(), false)?;
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(
+        pair.conn_mut(Client)
+            .path_stats(path_1)
+            .unwrap()
+            .udp_tx
+            .datagrams,
+        client_path_1.udp_tx.datagrams + 1
+    );
+
+    let server = pair.stats(Server);
+    pair.datagrams(Server).send(vec![0; 1].into(), false)?;
+    pair.drive_server();
+    assert_eq!(
+        pair.stats(Server).frame_tx.path_acks,
+        server.frame_tx.path_acks + 1
+    );
+    assert_eq!(
+        pair.stats(Server).udp_tx.datagrams,
+        server.udp_tx.datagrams + 1
+    );
+
+    pair.datagrams(Server).send(vec![0; 1].into(), false)?;
+    pair.drive_server();
+    assert_eq!(
+        pair.stats(Server).frame_tx.path_acks,
+        server.frame_tx.path_acks + 1
+    );
+    Ok(())
+}
+
+#[test]
 fn path_status() -> TestResult {
     let _guard = subscribe();
     let mut pair = ConnPair::builder().enable_multipath().connect();
@@ -186,9 +234,10 @@ fn multipath_cid_rotation() {
         })
         .connect();
 
+    // CID lifetimes start at the handshake. connect() may return max_ack_delay later.
     let mut round: u64 = 1;
-    let mut stop = pair.time;
-    let end = pair.time + 5 * CID_TIMEOUT;
+    let mut stop = pair.epoch;
+    let end = pair.epoch + 5 * CID_TIMEOUT;
 
     let mut active_cid_num = CidQueue::LEN as u64 + 1;
     active_cid_num = active_cid_num.min(LOCAL_CID_COUNT);
@@ -228,9 +277,11 @@ fn multipath_cid_rotation() {
     let initial_batch: u64 = (MAX_PATHS - 1) as u64 * CidQueue::LEN as u64;
     // Each round expires all CIDs, so they all get re-issued.
     let each_round: u64 = MAX_PATHS as u64 * CidQueue::LEN as u64;
-    // Connecting ends max_ack_delay after the CIDs were issued, so each window rotates fully.
-    let path_new_cids = initial_batch + (round - 1) * each_round;
-    debug_assert_eq!(path_new_cids, 85);
+    // The final round only pushes one set of CIDs with expires_before, the round is not run
+    // to completion to wait for the expiry messages from the client.
+    let final_round: u64 = MAX_PATHS as u64;
+    let path_new_cids = initial_batch + (round - 2) * each_round + final_round;
+    debug_assert_eq!(path_new_cids, 73);
     assert_eq!(stats.frame_tx.path_new_connection_id, path_new_cids);
 
     // We don't retire any CIDs before multipath is negotiated.
@@ -249,9 +300,9 @@ fn multipath_cid_rotation() {
     );
     assert_eq!(stats.frame_rx.retire_connection_id, 0);
 
-    // Every rotation completes inside its window, retirements included.
-    let path_retire_cids = MAX_PATHS as u64 * CidQueue::LEN as u64 * (round - 1);
-    debug_assert_eq!(path_retire_cids, 75);
+    // Test stops before last batch of retirements is sent.
+    let path_retire_cids = MAX_PATHS as u64 * CidQueue::LEN as u64 * (round - 2);
+    debug_assert_eq!(path_retire_cids, 60);
     assert_eq!(stats.frame_rx.path_retire_connection_id, path_retire_cids);
 }
 
@@ -2529,6 +2580,7 @@ fn path_open_challenge_lost() -> TestResult {
                 .unwrap()
                 .frame_tx
                 .path_challenge;
+            assert!(sent <= count);
             if sent == count {
                 return pair.time;
             }
