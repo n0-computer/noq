@@ -222,7 +222,13 @@ pub(super) enum EncodableFrame<'a> {
 }
 
 impl<'a> EncodableFrame<'a> {
-    /// Whether this is an ACK-eliciting frame.
+    /// Whether this frame elicits an ACK from the peer.
+    ///
+    /// A packet elicits an ACK if it contains at least one frame other than
+    /// ACK, PATH_ACK, CONNECTION_CLOSE or PADDING. For example, OBSERVED_ADDR
+    /// elicits an ACK even when sent alone.
+    ///
+    /// Keep this in sync with [`Frame::is_ack_eliciting`] on the receive side.
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         match self {
             EncodableFrame::PathAck(_) | EncodableFrame::Ack(_) | EncodableFrame::Close(_) => false,
@@ -519,6 +525,9 @@ impl Frame {
         }
     }
 
+    /// Whether this frame makes the received packet ack-eliciting.
+    ///
+    /// See [`EncodableFrame::is_ack_eliciting`] for the corresponding send-side rules.
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(
             *self,

@@ -1761,6 +1761,11 @@ impl Connection {
 
             self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
 
+            // CONNECTION_CLOSE packets return above. Here, a packet with an ACK and
+            // no ack-eliciting frames can only contain ACKs and padding.
+            let ack_only =
+                !builder.ack_eliciting && !builder.sent_frames().largest_acked.is_empty();
+
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
             // readiness while not writing any data. This degrades performance. The condition is
@@ -1768,7 +1773,7 @@ impl Connection {
             // frames aren't queued, so that lack of space in the datagram isn't the reason for just
             // writing ACKs.
             debug_assert!(
-                !(builder.sent_frames().is_ack_only(&self.streams)
+                !(ack_only
                     && !can_send.acks
                     && (can_send.other || can_send.space_specific)
                     && builder.buf.segment_size()
@@ -6663,10 +6668,7 @@ impl Connection {
         // Use space left after writing application data to send delayed ACKs early.
         // This can save an ACK-only packet when MaxAckDelay expires. Initial and
         // Handshake ACKs are always due immediately.
-        if can_send_acks
-            && builder.level == EncryptionLevel::OneRtt
-            && builder.sent_frames().has_non_ack_frames(&self.streams)
-        {
+        if can_send_acks && builder.level == EncryptionLevel::OneRtt && builder.ack_eliciting {
             // A PATH_ACK can acknowledge a different path from the one we're sending on.
             // Skip paths we already acknowledged earlier in this packet.
             for (path_id, pns) in space.number_spaces.iter_mut() {
@@ -7771,27 +7773,11 @@ struct SentFrames {
     /// The packet number of the largest acknowledged packet for each path
     largest_acked: FxHashMap<PathId, u64>,
     stream_frames: StreamMetaVec,
-    /// Whether the packet contains non-retransmittable frames (like datagrams)
-    non_retransmits: bool,
     /// If the datagram containing these frames should be padded to the min MTU
     requires_padding: bool,
 }
 
 impl SentFrames {
-    /// Returns whether the packet contains only ACKs
-    fn is_ack_only(&self, streams: &StreamsState) -> bool {
-        !self.largest_acked.is_empty() && !self.has_non_ack_frames(streams)
-    }
-
-    /// Whether the packet has a non-ACK frame that counts for scheduling.
-    ///
-    /// Path-specific retransmissions such as OBSERVED_ADDR don't count here.
-    fn has_non_ack_frames(&self, streams: &StreamsState) -> bool {
-        self.non_retransmits
-            || !self.stream_frames.is_empty()
-            || !self.retransmits.is_empty(streams)
-    }
-
     fn retransmits_mut(&mut self) -> &mut Retransmits {
         self.retransmits.get_or_create()
     }
@@ -7809,15 +7795,12 @@ impl SentFrames {
                     self.largest_acked.insert(PathId::ZERO, max);
                 }
             }
-            Close(_) => { /* non retransmittable, but after this we don't really care */ }
-            PathResponse(_) => self.non_retransmits = true,
+            Close(_) | PathResponse(_) | Ping(_) | ImmediateAck(_) | PathChallenge(_)
+            | Datagram(_) | NewToken(_) => {}
             HandshakeDone(_) => self.retransmits_mut().handshake_done = true,
             ReachOut(frame) => self.retransmits_mut().reach_out.push(frame),
             ObservedAddr(_) => self.path_retransmits.observed_address = true,
-            Ping(_) => self.non_retransmits = true,
-            ImmediateAck(_) => self.non_retransmits = true,
             AckFrequency(_) => self.retransmits_mut().ack_frequency = true,
-            PathChallenge(_) => self.non_retransmits = true,
             Crypto(crypto) => self.retransmits_mut().crypto.push_back(crypto),
             PathAbandon(path_abandon) => {
                 self.retransmits_mut()
@@ -7853,8 +7836,6 @@ impl SentFrames {
                 .retransmits_mut()
                 .retire_cids
                 .push((retire_cid.path_id.unwrap_or_default(), retire_cid.sequence)),
-            Datagram(_) => self.non_retransmits = true,
-            NewToken(_) => {}
             AddAddress(add_address) => {
                 self.retransmits_mut().add_address.insert(add_address);
             }
