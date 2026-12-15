@@ -71,6 +71,7 @@ impl RecvStream {
     /// Read data contiguously from the stream.
     ///
     /// Yields the number of bytes read into `buf` on success, or `None` if the stream was finished.
+    /// Once all data has been read, every further call yields `None`.
     ///
     /// This operation is cancel-safe.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, ReadError> {
@@ -158,7 +159,8 @@ impl RecvStream {
 
     /// Reads the next segment of data as zero-copy [`Bytes`].
     ///
-    /// Yields `None` if the stream was finished. Otherwise, yields the next segment of data. The
+    /// Yields `None` if the stream was finished, and on every call after all data has been read.
+    /// Otherwise, yields the next segment of data. The
     /// chunk's offset will be immediately after the last data yielded by [`RecvStream::read`] or
     /// [`RecvStream::read_chunk`]; use [`bytes_read()`](Self::bytes_read) to query that offset
     /// explicitly.
@@ -216,6 +218,7 @@ impl RecvStream {
     /// Fills `bufs` with the segments of data beginning immediately after the last data yielded
     /// by [`read`](Self::read), [`read_chunk`](Self::read_chunk), or
     /// [`read_many_chunks`](Self::read_many_chunks), or `None` if the stream was finished.
+    /// Once all data has been read, every further call yields `None`.
     ///
     /// Slightly more efficient than [`read`](Self::read) due to not copying. Chunk boundaries do
     /// not correspond to peer writes, and hence cannot be used as framing.
@@ -263,11 +266,19 @@ impl RecvStream {
     /// all data read. Uses unordered reads to be more efficient than using `AsyncRead` would
     /// allow. `size_limit` should be set to limit worst-case memory use.
     ///
+    /// Yields an empty `Vec` if all data has already been read, for example by an earlier
+    /// [`read`](Self::read) that reached the end of the stream.
+    ///
     /// This operation is *not* cancel-safe. If cancelled after it has begun reading, further read
     /// operations on the stream return [`ReadError::ClosedStream`].
     ///
     /// [`ReadToEndError::TooLong`]: crate::ReadToEndError::TooLong
     pub async fn read_to_end(&mut self, size_limit: usize) -> Result<Vec<u8>, ReadToEndError> {
+        // Once all data has been read the stream's state may already be gone, so `is_ordered`
+        // would fail. Match `read` and `read_chunk`, which yield `None` here.
+        if self.all_data_read {
+            return Ok(Vec::new());
+        }
         if !self.is_ordered()? {
             return Err(ReadError::ClosedStream.into());
         }
