@@ -1785,21 +1785,20 @@ impl Connection {
                 pad_datagram |= PadDatagram::ToMinMtu;
             }
 
-            for path_id in builder.sent_frames().largest_acked.keys() {
-                // Give the peer time to acknowledge this packet before we bundle the same
-                // ranges again. For an ack-eliciting packet that can take a round trip plus
-                // the peer's ACK delay. New ack-eliciting traffic on this path ends the wait.
-                let rebundle_after = self
-                    .path(*path_id)
-                    .map_or(Duration::ZERO, |path| path.rtt.get())
-                    + self.ack_frequency.peer_max_ack_delay
-                    + TIMER_GRANULARITY;
+            // Give the peer time to acknowledge this packet before we bundle the same
+            // ranges again. That takes one RTT of the path we send on, plus the peer's
+            // max_ack_delay, which may already be the value of an in-flight ACK_FREQUENCY.
+            // New ack-eliciting traffic on an acknowledged path ends its wait.
+            let rebundle_after = self.path_data(path_id).rtt.get()
+                + self.ack_frequency.max_ack_delay_for_pto()
+                + TIMER_GRANULARITY;
+            for acked_path_id in builder.sent_frames().largest_acked.keys() {
                 self.spaces[space_id]
-                    .for_path(*path_id)
+                    .for_path(*acked_path_id)
                     .pending_acks
                     .acks_sent(now, rebundle_after);
                 self.timers.stop(
-                    Timer::PerPath(*path_id, PathTimer::MaxAckDelay),
+                    Timer::PerPath(*acked_path_id, PathTimer::MaxAckDelay),
                     self.qlog.with_time(now),
                 );
             }
