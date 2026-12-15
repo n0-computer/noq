@@ -5,6 +5,7 @@ use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
 use std::dbg;
 
 use assert_matches::assert_matches;
+use bytes::Bytes;
 use testresult::TestResult;
 use tracing::info;
 
@@ -95,7 +96,13 @@ fn path_acks() {
 #[test]
 fn path_ack_bundled_with_datagram() -> TestResult {
     let _guard = subscribe();
-    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .with_deterministic_pns();
+    // Reproduces a gap before the DATAGRAM if path 1 ignores the deterministic
+    // packet number setting. The gap triggers an immediate ACK.
+    builder.client_endpoint_cfg.rng_seed(Some([54; 32]));
+    let mut pair = builder.connect();
 
     // Steer the client's datagram onto a new path so the server has to check
     // for pending ACKs beyond path zero.
@@ -108,38 +115,25 @@ fn path_ack_bundled_with_datagram() -> TestResult {
     )?;
     pair.drive();
 
-    let client_path_1 = pair.conn_mut(Client).path_stats(path_1).unwrap();
-    pair.datagrams(Client).send(vec![0; 1].into(), false)?;
+    pair.datagrams(Client).send(Bytes::new(), false)?;
     pair.drive_client();
     pair.drive_server();
-    assert_eq!(
-        pair.conn_mut(Client)
-            .path_stats(path_1)
-            .unwrap()
-            .udp_tx
-            .datagrams,
-        client_path_1.udp_tx.datagrams + 1
-    );
+    let timer = Timer::PerPath(path_1, PathTimer::MaxAckDelay);
+    assert!(pair.conn(Server).timer_pending(timer).is_some());
 
-    // The first reply should include the PATH_ACK. A second reply at the same
-    // instant should leave the PATH_ACK count unchanged.
-    let server = pair.stats(Server);
-    pair.datagrams(Server).send(vec![0; 1].into(), false)?;
+    let before = pair.stats(Server);
+    pair.datagrams(Server).send(Bytes::new(), false)?;
+    pair.drive_server();
+    let after = pair.stats(Server);
+    assert_eq!(after.frame_tx.path_acks, before.frame_tx.path_acks + 1);
+    assert_eq!(after.udp_tx.datagrams, before.udp_tx.datagrams + 1);
+    assert!(pair.conn(Server).timer_pending(timer).is_none());
+
+    pair.datagrams(Server).send(Bytes::new(), false)?;
     pair.drive_server();
     assert_eq!(
         pair.stats(Server).frame_tx.path_acks,
-        server.frame_tx.path_acks + 1
-    );
-    assert_eq!(
-        pair.stats(Server).udp_tx.datagrams,
-        server.udp_tx.datagrams + 1
-    );
-
-    pair.datagrams(Server).send(vec![0; 1].into(), false)?;
-    pair.drive_server();
-    assert_eq!(
-        pair.stats(Server).frame_tx.path_acks,
-        server.frame_tx.path_acks + 1
+        after.frame_tx.path_acks
     );
     Ok(())
 }
@@ -2571,32 +2565,14 @@ fn path_open_challenge_lost() -> TestResult {
     info!("dropping client's packet");
     pair.server.inbound.clear();
 
-    // A PTO probe can wake the client before it retries the PATH_CHALLENGE.
-    // Measure the backoff between actual challenges and drop any intervening
-    // packets so the server doesn't learn about the path too soon.
-    let next_challenge = |pair: &mut ConnPair, count: u64| {
-        loop {
-            pair.time = pair
-                .client
-                .next_wakeup()
-                .expect("couldn't drive client forward");
-            info!("advancing to {:?} for client", pair.time - pair.epoch);
-            pair.drive_client();
-            let sent = pair
-                .path_stats(Client, path_id)
-                .unwrap()
-                .frame_tx
-                .path_challenge;
-            assert!(sent <= count);
-            if sent == count {
-                return pair.time;
-            }
-            pair.server.inbound.clear();
-        }
-    };
+    // A PTO probe can wake the client before the next challenge is due.
+    let retry = Timer::PerPath(path_id, PathTimer::PathChallengeLost);
 
     // Drop the 2nd PATH_CHALLENGE
-    let second_challenge = next_challenge(&mut pair, 2);
+    pair.time = pair.conn(Client).timer_pending(retry).unwrap();
+    info!("advancing to {:?} for client", pair.time - pair.epoch);
+    let second_challenge = pair.time;
+    pair.drive_client();
     let client_stats = pair.path_stats(Client, path_id).unwrap();
     assert_eq!(client_stats.frame_tx.path_challenge, 2);
     assert!(pair.path_stats(Server, path_id).is_none());
@@ -2604,7 +2580,10 @@ fn path_open_challenge_lost() -> TestResult {
     pair.server.inbound.clear();
 
     // Send the 3rd PATH_CHALLENGE
-    let third_challenge = next_challenge(&mut pair, 3);
+    pair.time = pair.conn(Client).timer_pending(retry).unwrap();
+    info!("advancing to {:?} for client", pair.time - pair.epoch);
+    let third_challenge = pair.time;
+    pair.drive_client();
     let client_stats = pair.path_stats(Client, path_id).unwrap();
     assert_eq!(client_stats.frame_tx.path_challenge, 3);
     assert!(pair.path_stats(Server, path_id).is_none());

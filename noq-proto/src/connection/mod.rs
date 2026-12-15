@@ -1019,7 +1019,13 @@ impl Connection {
 
         let path = vacant_entry.insert(PathState { data, prev: None });
 
-        let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
+        #[cfg(test)]
+        let mut pn_space = match self.config.deterministic_packet_numbers {
+            true => PacketNumberSpace::new_deterministic(now, SpaceId::Data),
+            false => PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng),
+        };
+        #[cfg(not(test))]
+        let mut pn_space = PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
         if let Some(pn) = pn {
             pn_space.dedup.insert(pn);
         }
@@ -1690,8 +1696,7 @@ impl Connection {
                         is_multipath_negotiated,
                         &mut builder,
                         &mut self.path_stats.get_mut(*path_id).frame_tx,
-                        self.crypto_state.has_keys(space_id.encryption_level()),
-                        false,
+                        AckMode::Always,
                     );
                 }
 
@@ -6155,8 +6160,7 @@ impl Connection {
         builder: &mut PacketBuilder<'a, 'b>,
     ) {
         let is_multipath_negotiated = self.is_multipath_negotiated();
-        let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
-        let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
+        let is_0rtt = builder.level == EncryptionLevel::ZeroRtt;
         let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
         let space = &mut self.spaces[space_id];
         let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
@@ -6195,10 +6199,8 @@ impl Connection {
         }
 
         // ACK
-        if !scheduling_info.is_abandoned
-            && scheduling_info.can_send_data
-            && scheduling_info.status_allows_data
-        {
+        let can_send_acks = scheduling_info.can_send_data && scheduling_info.status_allows_data;
+        if can_send_acks {
             for (path_id, pns) in space
                 .number_spaces
                 .iter_mut()
@@ -6213,8 +6215,7 @@ impl Connection {
                     is_multipath_negotiated,
                     builder,
                     stats,
-                    space_has_keys,
-                    false,
+                    AckMode::Always,
                 );
             }
         }
@@ -6662,18 +6663,9 @@ impl Connection {
         // Use space left after writing application data to send delayed ACKs early.
         // This can save an ACK-only packet when MaxAckDelay expires. Initial and
         // Handshake ACKs are always due immediately.
-        let sent = builder.sent_frames();
-        // Match `SentFrames::is_ack_only` when deciding what counts as another frame.
-        // It ignores OBSERVED_ADDR, for example, so adding an ACK to just that frame
-        // would look like an unscheduled ACK-only packet to `poll_transmit_path_space`.
-        let has_other_frames = !sent.stream_frames.is_empty()
-            || !sent.retransmits.is_empty(&self.streams)
-            || sent.non_retransmits;
-        if has_other_frames
-            && space_id == SpaceId::Data
-            && !scheduling_info.is_abandoned
-            && scheduling_info.can_send_data
-            && scheduling_info.status_allows_data
+        if can_send_acks
+            && builder.level == EncryptionLevel::OneRtt
+            && builder.sent_frames().has_non_ack_frames(&self.streams)
         {
             // A PATH_ACK can acknowledge a different path from the one we're sending on.
             // Skip paths we already acknowledged earlier in this packet.
@@ -6690,8 +6682,7 @@ impl Connection {
                         is_multipath_negotiated,
                         builder,
                         stats,
-                        space_has_keys,
-                        true,
+                        AckMode::IfSpaceAllows,
                     );
                 }
             }
@@ -6712,11 +6703,10 @@ impl Connection {
         is_multipath_negotiated: bool,
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
-        space_has_keys: bool,
-        is_bundled: bool,
+        mode: AckMode,
     ) {
         // ACK frames are forbidden in 0-RTT packets.
-        debug_assert!(space_has_keys, "tried to send ACK in 0-RTT");
+        debug_assert_ne!(builder.level, EncryptionLevel::ZeroRtt);
 
         debug_assert!(
             is_multipath_negotiated || path_id == PathId::ZERO,
@@ -6745,13 +6735,13 @@ impl Connection {
         if is_multipath_negotiated && space_id == SpaceId::Data {
             if !ranges.is_empty() {
                 let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
-                if !is_bundled || frame.size() <= builder.frame_space_remaining() {
+                if mode == AckMode::Always || frame.size() <= builder.frame_space_remaining() {
                     builder.write_frame(frame, stats);
                 }
             }
         } else {
             let frame = frame::Ack::encoder(delay, ranges, ecn);
-            if !is_bundled || frame.size() <= builder.frame_space_remaining() {
+            if mode == AckMode::Always || frame.size() <= builder.frame_space_remaining() {
                 builder.write_frame(frame, stats);
             }
         }
@@ -7766,6 +7756,14 @@ const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE + 32;
 const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
     1 + 4 + 1 + MAX_CID_SIZE + 1 + MAX_CID_SIZE + VarInt::from_u32(u16::MAX as u32).size() + 4;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AckMode {
+    /// Write the ACK unconditionally, assuming the caller left enough room.
+    Always,
+    /// Use spare space in an outgoing packet, leaving the ACK pending if it won't fit.
+    IfSpaceAllows,
+}
+
 #[derive(Default)]
 struct SentFrames {
     retransmits: ThinRetransmits,
@@ -7782,10 +7780,16 @@ struct SentFrames {
 impl SentFrames {
     /// Returns whether the packet contains only ACKs
     fn is_ack_only(&self, streams: &StreamsState) -> bool {
-        !self.largest_acked.is_empty()
-            && !self.non_retransmits
-            && self.stream_frames.is_empty()
-            && self.retransmits.is_empty(streams)
+        !self.largest_acked.is_empty() && !self.has_non_ack_frames(streams)
+    }
+
+    /// Whether the packet has a non-ACK frame that counts for scheduling.
+    ///
+    /// Path-specific retransmissions such as OBSERVED_ADDR don't count here.
+    fn has_non_ack_frames(&self, streams: &StreamsState) -> bool {
+        self.non_retransmits
+            || !self.stream_frames.is_empty()
+            || !self.retransmits.is_empty(streams)
     }
 
     fn retransmits_mut(&mut self) -> &mut Retransmits {

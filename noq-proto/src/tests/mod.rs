@@ -4566,6 +4566,68 @@ fn voluntary_ack_with_large_datagrams() {
     );
 }
 
+#[test]
+fn ack_bundled_with_datagrams() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().with_deterministic_pns().connect();
+
+    // One packet leaves the ACK pending until the server replies or the timer fires.
+    pair.datagrams(Client).send(Bytes::new(), false)?;
+    pair.drive_client();
+    pair.drive_server();
+
+    let before = pair.stats(Server);
+    pair.datagrams(Server).send(Bytes::new(), false)?;
+    pair.drive_server();
+    let after = pair.stats(Server);
+    assert_eq!(after.frame_tx.acks, before.frame_tx.acks + 1);
+    assert_eq!(after.udp_tx.datagrams, before.udp_tx.datagrams + 1);
+
+    // The client hasn't seen the reply yet, so the ranges are still pending.
+    // Sending another datagram right away shouldn't repeat the ACK.
+    pair.datagrams(Server).send(Bytes::new(), false)?;
+    pair.drive_server();
+    assert_eq!(pair.stats(Server).frame_tx.acks, after.frame_tx.acks);
+
+    pair.drive();
+    assert_eq!(pair.stats(Server).frame_tx.acks, after.frame_tx.acks);
+    Ok(())
+}
+
+#[test]
+fn full_packet_leaves_ack_pending() -> TestResult {
+    use crate::connection::timer::{PathTimer, Timer};
+
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().with_deterministic_pns().connect();
+    pair.datagrams(Client).send(Bytes::new(), false)?;
+    pair.drive_client();
+    pair.drive_server();
+
+    let timer = Timer::PerPath(PathId::ZERO, PathTimer::MaxAckDelay);
+    let deadline = pair.conn(Server).timer_pending(timer).unwrap();
+    let before = pair.stats(Server);
+
+    // Fill the packet with stream data. The ACK must keep its original deadline.
+    let stream = pair.streams(Server).open(Dir::Uni).unwrap();
+    let mtu = pair.conn(Server).path_mtu(PathId::ZERO) as usize;
+    pair.send_stream(Server, stream).write(&vec![0; mtu])?;
+    let now = pair.time;
+    let packet = pair
+        .conn_mut(Server)
+        .poll_transmit(now, NonZeroUsize::MIN, &mut Vec::new())
+        .unwrap();
+    assert_eq!(packet.size, mtu);
+    assert_eq!(pair.stats(Server).frame_tx.acks, before.frame_tx.acks);
+    assert_eq!(pair.conn(Server).timer_pending(timer), Some(deadline));
+
+    // The remaining stream data leaves room for the ACK in the next packet.
+    pair.drive_server();
+    assert_eq!(pair.stats(Server).frame_tx.acks, before.frame_tx.acks + 1);
+    assert_eq!(pair.conn(Server).timer_pending(timer), None);
+    Ok(())
+}
+
 /// Test the address discovery extension on a normal setup.
 #[test]
 fn address_discovery() {
@@ -4920,58 +4982,6 @@ fn network_change_single_path_recovery() {
         Ok(Some(chunk)) if chunk.bytes == MSG
     );
     let _ = chunks.finalize();
-}
-
-#[test]
-fn ack_bundled_with_datagrams() {
-    let _guard = subscribe();
-    let mut pair = Pair::default();
-    let (client_ch, server_ch) = pair.connect();
-
-    // One packet leaves the server below the threshold for an immediate ACK.
-    // Keep time fixed so the ACK is still pending when the server replies.
-    pair.client_datagrams(client_ch)
-        .send(vec![0; 1].into(), false)
-        .unwrap();
-    pair.drive_client();
-    pair.drive_server();
-
-    let acks_before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
-    let datagrams_before = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
-
-    // The reply and the ACK should fit in a single UDP datagram.
-    pair.server_datagrams(server_ch)
-        .send(vec![0; 1].into(), false)
-        .unwrap();
-    pair.drive_server();
-
-    let acks_after = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
-    assert_eq!(acks_after, acks_before + 1, "ACK not bundled with DATAGRAM");
-    assert_eq!(
-        pair.server_conn_mut(server_ch).stats().udp_tx.datagrams,
-        datagrams_before + 1,
-        "bundled ACK took a packet of its own"
-    );
-
-    // The client hasn't seen the reply yet, so the ranges are still pending.
-    // Sending another datagram right away shouldn't repeat the ACK.
-    pair.server_datagrams(server_ch)
-        .send(vec![0; 1].into(), false)
-        .unwrap();
-    pair.drive_server();
-    assert_eq!(
-        pair.server_conn_mut(server_ch).stats().frame_tx.acks,
-        acks_after,
-        "ACK bundled again before the throttle expired"
-    );
-
-    // Bundling should also have cancelled the server's MaxAckDelay timer.
-    pair.drive();
-    assert_eq!(
-        pair.server_conn_mut(server_ch).stats().frame_tx.acks,
-        acks_after,
-        "ACK sent again after being bundled"
-    );
 }
 
 /// Verify that dropping oversized datagrams will trigger a DatagramsUnblocked event.

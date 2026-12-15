@@ -2673,54 +2673,33 @@ mod test {
 
     #[test]
     fn ack_size_is_exact() {
-        const ECN: EcnCounts = EcnCounts {
-            ect0: 1 << 20,
-            ect1: 0,
+        let ecn = EcnCounts {
+            ect0: 1 << 61,
+            ect1: 1 << 20,
             ce: 70,
         };
-        for range_count in [1u64, 2, 10, 100] {
-            let mut ranges = ArrayRangeSet::new();
-            // Vary both range lengths and gaps across varint size boundaries.
-            for i in 0..range_count {
-                let start = i * i * 1000;
-                ranges.insert(start..start + i + 1);
-            }
-            for ecn in [None, Some(&ECN)] {
-                let ack = Ack::encoder(1 << 15, &ranges, ecn);
-                let mut buf = Vec::new();
-                ack.encode(&mut buf);
-                assert_eq!(ack.size(), buf.len());
-
-                let path_ack = PathAck::encoder(PathId(300), 5, &ranges, ecn);
-                let mut buf = Vec::new();
-                path_ack.encode(&mut buf);
-                assert_eq!(path_ack.size(), buf.len());
-            }
-        }
-    }
-
-    #[test]
-    #[allow(clippy::range_plus_one)]
-    fn ack_size_is_exact_at_max_varints() {
-        const ECN: EcnCounts = EcnCounts {
+        let wide_ecn = EcnCounts {
             ect0: 1 << 61,
             ect1: 1 << 61,
             ce: 1 << 61,
         };
-        let mut ranges = ArrayRangeSet::new();
-        // Space the packets far enough apart that every gap needs an eight-byte varint.
-        for i in 0..64u64 {
-            ranges.insert(i << 40..(i << 40) + 1);
-            for ecn in [None, Some(&ECN)] {
-                let ack = Ack::encoder(1 << 61, &ranges, ecn);
-                let mut buf = Vec::new();
-                ack.encode(&mut buf);
-                assert_eq!(ack.size(), buf.len());
+        // Exercise short and eight-byte varints, including the path ID and gaps.
+        for (path, delay, stride) in [(PathId(300), 5, 1000), (PathId::MAX, 1 << 61, 1 << 40)] {
+            let mut ranges = ArrayRangeSet::new();
+            for i in 0..100u64 {
+                let start = i * i * stride;
+                ranges.insert(start..start + i + 1);
+                for counts in [None, Some(&ecn), Some(&wide_ecn)] {
+                    let mut buf = Vec::new();
+                    let ack = Ack::encoder(delay, &ranges, counts);
+                    ack.encode(&mut buf);
+                    assert_eq!(ack.size(), buf.len());
 
-                let path_ack = PathAck::encoder(PathId::MAX, 1 << 61, &ranges, ecn);
-                let mut buf = Vec::new();
-                path_ack.encode(&mut buf);
-                assert_eq!(path_ack.size(), buf.len());
+                    buf.clear();
+                    let path_ack = PathAck::encoder(path, delay, &ranges, counts);
+                    path_ack.encode(&mut buf);
+                    assert_eq!(path_ack.size(), buf.len());
+                }
             }
         }
     }

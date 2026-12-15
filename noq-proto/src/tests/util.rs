@@ -585,6 +585,13 @@ impl ConnPairBuilder {
         self
     }
 
+    /// Avoid random gaps that would trigger immediate ACKs in delayed ACK tests.
+    pub(super) fn with_deterministic_pns(mut self) -> Self {
+        self.client_transport_cfg.deterministic_packet_numbers(true);
+        self.server_transport_cfg.deterministic_packet_numbers(true);
+        self
+    }
+
     /// Enables automatic key updates.
     ///
     /// By default a built pair pins the first key phase out of reach, so that a test cannot be
