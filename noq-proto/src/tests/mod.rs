@@ -4376,7 +4376,8 @@ fn datagram_gso() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
 
-    // The client sends its ACK now, so none rides on the datagrams below.
+    // Prompt the client to send its ACK before we count bytes. An ACK in the first
+    // GSO segment would increase the segment size and add padding to the rest.
     pair.server_datagrams(server_ch)
         .send(Bytes::new(), false)
         .unwrap();
@@ -4927,6 +4928,8 @@ fn ack_bundled_with_datagrams() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
 
+    // One packet leaves the server below the threshold for an immediate ACK.
+    // Keep time fixed so the ACK is still pending when the server replies.
     pair.client_datagrams(client_ch)
         .send(vec![0; 1].into(), false)
         .unwrap();
@@ -4936,6 +4939,7 @@ fn ack_bundled_with_datagrams() {
     let acks_before = pair.server_conn_mut(server_ch).stats().frame_tx.acks;
     let datagrams_before = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
 
+    // The reply and the ACK should fit in a single UDP datagram.
     pair.server_datagrams(server_ch)
         .send(vec![0; 1].into(), false)
         .unwrap();
@@ -4949,6 +4953,8 @@ fn ack_bundled_with_datagrams() {
         "bundled ACK took a packet of its own"
     );
 
+    // The client hasn't seen the reply yet, so the ranges are still pending.
+    // Sending another datagram right away shouldn't repeat the ACK.
     pair.server_datagrams(server_ch)
         .send(vec![0; 1].into(), false)
         .unwrap();
@@ -4959,6 +4965,7 @@ fn ack_bundled_with_datagrams() {
         "ACK bundled again before the throttle expired"
     );
 
+    // Bundling should also have cancelled the server's MaxAckDelay timer.
     pair.drive();
     assert_eq!(
         pair.server_conn_mut(server_ch).stats().frame_tx.acks,

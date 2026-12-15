@@ -97,6 +97,8 @@ fn path_ack_bundled_with_datagram() -> TestResult {
     let _guard = subscribe();
     let mut pair = ConnPair::builder().enable_multipath().connect();
 
+    // Steer the client's datagram onto a new path so the server has to check
+    // for pending ACKs beyond path zero.
     pair.set_path_status(Client, PathId::ZERO, PathStatus::Backup)?;
     let server_addr = pair.routes.public_server_addr();
     let path_1 = pair.open_path(
@@ -119,6 +121,8 @@ fn path_ack_bundled_with_datagram() -> TestResult {
         client_path_1.udp_tx.datagrams + 1
     );
 
+    // The first reply should include the PATH_ACK. A second reply at the same
+    // instant should leave the PATH_ACK count unchanged.
     let server = pair.stats(Server);
     pair.datagrams(Server).send(vec![0; 1].into(), false)?;
     pair.drive_server();
@@ -234,7 +238,8 @@ fn multipath_cid_rotation() {
         })
         .connect();
 
-    // CID lifetimes start at the handshake. connect() may return max_ack_delay later.
+    // Measure each round from the handshake, when the server issued its first CIDs.
+    // By the time connect() returns, a delayed ACK may have advanced the clock.
     let mut round: u64 = 1;
     let mut stop = pair.epoch;
     let end = pair.epoch + 5 * CID_TIMEOUT;
@@ -2566,7 +2571,9 @@ fn path_open_challenge_lost() -> TestResult {
     info!("dropping client's packet");
     pair.server.inbound.clear();
 
-    // A PTO probe may come first, because path 1 starts from an RTT sample with ACK delay.
+    // A PTO probe can wake the client before it retries the PATH_CHALLENGE.
+    // Measure the backoff between actual challenges and drop any intervening
+    // packets so the server doesn't learn about the path too soon.
     let next_challenge = |pair: &mut ConnPair, count: u64| {
         loop {
             pair.time = pair

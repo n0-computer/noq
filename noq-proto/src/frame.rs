@@ -1075,7 +1075,7 @@ impl<'a> PathAckEncoder<'a> {
         }
     }
 
-    /// Returns the encoded size of this frame.
+    /// Exact size in bytes, including the frame type and path ID.
     pub(crate) fn size(&self) -> usize {
         self.get_type().size()
             + self.path_id.size()
@@ -1195,24 +1195,30 @@ impl<'a> AckEncoder<'a> {
         }
     }
 
-    /// Returns the encoded size of this frame.
+    /// Exact size in bytes, including the frame type.
     pub(crate) fn size(&self) -> usize {
         self.get_type().size() + ack_fields_size(self.delay, self.ranges, self.ecn)
     }
 }
 
-/// Returns the encoded size of the ACK fields after the frame type and path ID.
+/// Counts the bytes shared by the ACK and PATH_ACK formats.
+///
+/// Keep this in sync with both encoders. Underestimating can overflow the packet
+/// buffer. Overestimating can prevent bundling even when there's room.
 fn ack_fields_size(delay: u64, ranges: &ArrayRangeSet, ecn: Option<&EcnCounts>) -> usize {
     let mut rest = ranges.iter().rev();
     let Some(first) = rest.next() else {
         return 0;
     };
+    // The highest range sets the largest acknowledged packet number. The range
+    // count only includes the additional ranges that follow it.
     let mut size = VarInt(first.end - 1).size()
         + VarInt(delay).size()
         + VarInt(ranges.range_count() as u64 - 1).size()
         + VarInt(first.end - first.start - 1).size();
     let mut prev = first.start;
     for block in rest {
+        // Both gap and range lengths are encoded as the number of packets minus one.
         size += VarInt(prev - block.end - 1).size() + VarInt(block.end - block.start - 1).size();
         prev = block.start;
     }
@@ -2674,6 +2680,7 @@ mod test {
         };
         for range_count in [1u64, 2, 10, 100] {
             let mut ranges = ArrayRangeSet::new();
+            // Vary both range lengths and gaps across varint size boundaries.
             for i in 0..range_count {
                 let start = i * i * 1000;
                 ranges.insert(start..start + i + 1);
@@ -2701,6 +2708,7 @@ mod test {
             ce: 1 << 61,
         };
         let mut ranges = ArrayRangeSet::new();
+        // Space the packets far enough apart that every gap needs an eight-byte varint.
         for i in 0..64u64 {
             ranges.insert(i << 40..(i << 40) + 1);
             for ecn in [None, Some(&ECN)] {

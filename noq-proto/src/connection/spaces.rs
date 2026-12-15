@@ -1164,7 +1164,9 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
-    /// The time from which pending ACKs ride along in packets sent for other frames.
+    /// Earliest time we may bundle an ACK with other frames.
+    ///
+    /// This never schedules a transmission or delays an ACK that's due.
     next_bundle: Option<Instant>,
 }
 
@@ -1215,7 +1217,9 @@ impl PendingAcks {
         self.immediate_ack_required && !self.ranges.is_empty()
     }
 
-    /// Returns whether pending ACKs can ride along in a packet sent for other frames.
+    /// Whether we may add an ACK to a packet we're already sending.
+    ///
+    /// This can be true even when [`Self::can_send`] is false.
     pub(super) fn can_bundle(&self, now: Instant) -> bool {
         !self.ranges.is_empty() && self.next_bundle.is_some_and(|at| at <= now)
     }
@@ -1261,7 +1265,8 @@ impl PendingAcks {
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
             self.earliest_ack_eliciting_since_last_ack_sent = Some(now);
-            // A new ACK can ride along at once, ending the wait `acks_sent` set.
+            // We have something new to acknowledge, so the next outgoing packet
+            // can include an ACK even if the wait set by `acks_sent` hasn't elapsed.
             self.next_bundle = Some(now);
             return true;
         }
@@ -1306,19 +1311,15 @@ impl PendingAcks {
         }
     }
 
-    /// Should be called whenever ACKs have been sent
+    /// Resets the ACK counters and deadline after writing an ACK.
     ///
-    /// This will suppress sending further ACKs until additional ACK eliciting frames arrive
+    /// If a bundled ACK didn't fit, skip this call so the original deadline still applies.
+    ///
+    /// Keep the ranges in case the ACK is lost, but wait `rebundle_after` before
+    /// bundling them again unless a new ack-eliciting packet arrives.
     pub(super) fn acks_sent(&mut self, now: Instant, rebundle_after: Duration) {
-        // It is possible (though unlikely) that the ACKs we just sent do not cover all the
-        // ACK-eliciting packets we have received (e.g. if there is not enough room in the packet to
-        // fit all the ranges). To keep things simple, however, we assume they do. If there are
-        // indeed some ACKs that weren't covered, the packets might be ACKed later anyway, because
-        // they are still contained in `self.ranges`. If we somehow fail to send the ACKs at a later
-        // moment, the peer will assume the packets got lost and will retransmit their frames in a
-        // new packet, which is suboptimal, because we already received them. Our assumption here is
-        // that simplicity results in code that is more performant, even in the presence of
-        // occasional redundant retransmits.
+        // We can reset all counters because the encoder includes every retained range.
+        // Revisit this if we ever send only the ranges that fit.
         self.immediate_ack_required = false;
         self.ack_eliciting_since_last_ack_sent = 0;
         self.non_ack_eliciting_since_last_ack_sent = 0;
