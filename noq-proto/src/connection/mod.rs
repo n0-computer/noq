@@ -1776,8 +1776,9 @@ impl Connection {
             }
 
             for path_id in builder.sent_frames().largest_acked.keys() {
-                // The packet carrying these ACKs is ack-eliciting, so give the peer time to
-                // acknowledge it before bundling the next ACK, unless new packets arrive.
+                // The packet carrying these ACKs is ack-eliciting. Bundling the next ACK before
+                // the peer can acknowledge it wastes the peer's work. A new ack-eliciting
+                // packet from the peer ends this wait early.
                 let rebundle_after = self
                     .path(*path_id)
                     .map_or(Duration::ZERO, |path| path.rtt.get())
@@ -6658,14 +6659,17 @@ impl Connection {
             );
         }
 
-        // ACKs not yet due ride along in the space left by other frames, at most about once
-        // per RTT per path. One that enlarges the first segment of a GSO batch pads the
-        // batch's other segments to the same size.
+        // ACKs not yet due ride along with other frames, at most about once per RTT per path.
+        // Initial and Handshake ACKs go out at once, so only Data ACKs wait here. An ACK
+        // bundled into the first segment of a GSO batch pads the batch's other segments too.
         let sent = builder.sent_frames();
+        // `SentFrames::is_ack_only` ignores frames such as OBSERVED_ADDR, so an ACK bundled
+        // with only those would trip the ACK-only check in `poll_transmit_path_space`.
         let has_other_frames = !sent.stream_frames.is_empty()
             || !sent.retransmits.is_empty(&self.streams)
             || sent.non_retransmits;
         if has_other_frames
+            && space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
@@ -6691,7 +6695,7 @@ impl Connection {
         }
     }
 
-    /// Writes pending ACKs into a buffer, unless bundled ACKs would not fit
+    /// Writes pending ACKs into a buffer, unless bundled ACKs would not fit.
     fn populate_acks<'a, 'b>(
         now: Instant,
         receiving_ecn: bool,
@@ -6731,6 +6735,7 @@ impl Connection {
         let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
         let delay = delay_micros >> ack_delay_exp.into_inner();
 
+        // A bundled ACK too large for the remaining space stays pending for a later packet.
         if is_multipath_negotiated && space_id == SpaceId::Data {
             if !ranges.is_empty() {
                 let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);

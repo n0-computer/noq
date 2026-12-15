@@ -1215,7 +1215,7 @@ impl PendingAcks {
         self.immediate_ack_required && !self.ranges.is_empty()
     }
 
-    /// Whether ACK frames can ride along in a packet that is sent for other frames.
+    /// Returns whether pending ACKs can ride along in a packet sent for other frames.
     pub(super) fn can_bundle(&self, now: Instant) -> bool {
         !self.ranges.is_empty() && self.next_bundle.is_some_and(|at| at <= now)
     }
@@ -1261,6 +1261,7 @@ impl PendingAcks {
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
             self.earliest_ack_eliciting_since_last_ack_sent = Some(now);
+            // A new ACK can ride along at once, ending the wait `acks_sent` set.
             self.next_bundle = Some(now);
             return true;
         }
