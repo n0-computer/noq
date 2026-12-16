@@ -71,7 +71,7 @@
 <a href=#71 id=71 data-nosnippet>71</a>    <span class="doccomment">/// Read data contiguously from the stream.
 <a href=#72 id=72 data-nosnippet>72</a>    ///
 <a href=#73 id=73 data-nosnippet>73</a>    /// Yields the number of bytes read into `buf` on success, or `None` if the stream was
-<a href=#74 id=74 data-nosnippet>74</a>    /// finished.
+<a href=#74 id=74 data-nosnippet>74</a>    /// finished and all data has already been read.
 <a href=#75 id=75 data-nosnippet>75</a>    ///
 <a href=#76 id=76 data-nosnippet>76</a>    /// This operation is cancel-safe.
 <a href=#77 id=77 data-nosnippet>77</a>    </span><span class="kw">pub async fn </span>read(<span class="kw-2">&amp;mut </span><span class="self">self</span>, buf: <span class="kw-2">&amp;mut </span>[u8]) -&gt; <span class="prelude-ty">Result</span>&lt;<span class="prelude-ty">Option</span>&lt;usize&gt;, ReadError&gt; {
@@ -159,10 +159,10 @@
 <a href=#159 id=159 data-nosnippet>159</a>
 <a href=#160 id=160 data-nosnippet>160</a>    <span class="doccomment">/// Reads the next segment of data as zero-copy [`Bytes`].
 <a href=#161 id=161 data-nosnippet>161</a>    ///
-<a href=#162 id=162 data-nosnippet>162</a>    /// Yields `None` if the stream was finished.  Otherwise, yields the next segment of
-<a href=#163 id=163 data-nosnippet>163</a>    /// data. The chunk's offset will be immediately after the last data yielded by
-<a href=#164 id=164 data-nosnippet>164</a>    /// [`Self::read`] or [`Self::read_chunk`]; use [`Self::bytes_read`] to query that
-<a href=#165 id=165 data-nosnippet>165</a>    /// offset explicitly.
+<a href=#162 id=162 data-nosnippet>162</a>    /// Yields `None` if the stream was finished and all data has already been read.
+<a href=#163 id=163 data-nosnippet>163</a>    /// Otherwise, yields the next segment of data. The chunk's offset will be immediately
+<a href=#164 id=164 data-nosnippet>164</a>    /// after the last data yielded by [`Self::read`] or [`Self::read_chunk`]; use
+<a href=#165 id=165 data-nosnippet>165</a>    /// [`Self::bytes_read`] to query that offset explicitly.
 <a href=#166 id=166 data-nosnippet>166</a>    ///
 <a href=#167 id=167 data-nosnippet>167</a>    /// For unordered reads, convert the stream into an unordered stream using
 <a href=#168 id=168 data-nosnippet>168</a>    /// [`Self::into_unordered`].
@@ -216,7 +216,7 @@
 <a href=#216 id=216 data-nosnippet>216</a>    ///
 <a href=#217 id=217 data-nosnippet>217</a>    /// Fills `bufs` with the segments of data beginning immediately after the last data
 <a href=#218 id=218 data-nosnippet>218</a>    /// yielded by [`Self::read`], [`Self::read_chunk`], or [`Self::read_many_chunks`], or
-<a href=#219 id=219 data-nosnippet>219</a>    /// `None` if the stream was finished.
+<a href=#219 id=219 data-nosnippet>219</a>    /// `None` if the stream was finished and all data has already been read.
 <a href=#220 id=220 data-nosnippet>220</a>    ///
 <a href=#221 id=221 data-nosnippet>221</a>    /// Slightly more efficient than [`read`](Self::read) due to not copying. Chunk
 <a href=#222 id=222 data-nosnippet>222</a>    /// boundaries do not correspond to peer writes, and hence cannot be used as framing.
@@ -264,7 +264,7 @@
 <a href=#264 id=264 data-nosnippet>264</a>    /// discarding all data read. Uses unordered reads to be more efficient than using
 <a href=#265 id=265 data-nosnippet>265</a>    /// `AsyncRead` would allow. `size_limit` should be set to limit worst-case memory use.
 <a href=#266 id=266 data-nosnippet>266</a>    ///
-<a href=#267 id=267 data-nosnippet>267</a>    /// Yields an empty `Vec` if the stream is finished.
+<a href=#267 id=267 data-nosnippet>267</a>    /// Yields an empty `Vec` if the stream is finished and all data has already been read.
 <a href=#268 id=268 data-nosnippet>268</a>    ///
 <a href=#269 id=269 data-nosnippet>269</a>    /// This operation is *not* cancel-safe. If cancelled after it has begun reading,
 <a href=#270 id=270 data-nosnippet>270</a>    /// further read operations on the stream return [`ReadError::ClosedStream`].
