@@ -1923,6 +1923,7 @@ name = "noq"
 version = "1.7.0"
 dependencies = [
  "anyhow",
+ "assert_matches",
  "async-executor",
  "async-fs",
  "async-global-executor",

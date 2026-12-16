@@ -274,17 +274,10 @@ impl RecvStream {
     ///
     /// [`ReadToEndError::TooLong`]: crate::ReadToEndError::TooLong
     pub async fn read_to_end(&mut self, size_limit: usize) -> Result<Vec<u8>, ReadToEndError> {
-        // Once all data has been read the stream's state may already be gone, so `is_ordered`
-        // would fail. Match `read` and `read_chunk`, which yield `None` here.
-        if self.all_data_read {
-            return Ok(Vec::new());
-        }
-        if !self.is_ordered()? {
-            return Err(ReadError::ClosedStream.into());
-        }
         ReadToEnd {
             stream: self,
             buffer: ReadToEndBuffer::new(size_limit),
+            did_check_order: false,
         }
         .await
     }
@@ -300,7 +293,6 @@ impl RecvStream {
             return Ok(());
         }
         conn.inner.recv_stream(self.stream).stop(error_code)?;
-        self.all_data_read = true;
         // Clean up shared state that might be left over from a cancelled read
         // operation, so `drop` doesn't have to
         conn.blocked_readers.remove(&self.stream);
@@ -411,6 +403,7 @@ impl RecvStream {
                 let mut recv = conn.inner.recv_stream(self.stream);
                 let mut chunks = recv.read(ordered).map_err(|e| match e {
                     ReadableError::ClosedStream => ReadError::ClosedStream,
+                    // TODO(2.0): Make a ReadError::IllegalOrderedRead.
                     ReadableError::IllegalOrderedRead => ReadError::ClosedStream,
                 })?;
                 let status = read_fn(&mut chunks);
@@ -546,11 +539,29 @@ impl<T> From<(Option<T>, Option<proto::ReadError>)> for ReadStatus<T> {
 struct ReadToEnd<'a> {
     stream: &'a mut RecvStream,
     buffer: ReadToEndBuffer,
+    did_check_order: bool,
 }
 
 impl Future for ReadToEnd<'_> {
     type Output = Result<Vec<u8>, ReadToEndError>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.did_check_order {
+            // RecvStream::read_to_end can only work if the stream was ordered before it was
+            // called. We only check this on the first poll as this poll itself reads
+            // unordered. However if all data is read before this call we need to have the
+            // generic read behaviour of returning no data for future reads, which is
+            // implemented in poll_read_generic. In that case stream.is_ordered() would
+            // return a ClosedStream error as proto would already have removed the stream
+            // state (proto::RecvStream only contains the stream ID, the stream state is
+            // stored in proto::Connection).
+            if !self.stream.all_data_read && !self.stream.is_ordered()? {
+                // ClosedStream here is not the best error, IllegalOrderedRead would be
+                // better. But we had to make this backwards compatible.
+                // TODO(2.0): Make this its own error variant.
+                return Poll::Ready(Err(ReadError::ClosedStream.into()));
+            }
+            self.did_check_order = true;
+        }
         loop {
             match ready!(self.stream.poll_read_chunk(cx, usize::MAX, false))? {
                 Some(chunk) => self.buffer.push(chunk)?,

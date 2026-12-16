@@ -100,6 +100,7 @@ web-time = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+assert_matches = { workspace = true }
 crc = { workspace = true }
 criterion = { workspace = true }
 directories-next = { workspace = true }
