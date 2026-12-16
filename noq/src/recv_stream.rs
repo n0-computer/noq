@@ -71,7 +71,7 @@ impl RecvStream {
     /// Read data contiguously from the stream.
     ///
     /// Yields the number of bytes read into `buf` on success, or `None` if the stream was
-    /// finished.
+    /// finished and all data has already been read.
     ///
     /// This operation is cancel-safe.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, ReadError> {
@@ -159,10 +159,10 @@ impl RecvStream {
 
     /// Reads the next segment of data as zero-copy [`Bytes`].
     ///
-    /// Yields `None` if the stream was finished.  Otherwise, yields the next segment of
-    /// data. The chunk's offset will be immediately after the last data yielded by
-    /// [`Self::read`] or [`Self::read_chunk`]; use [`Self::bytes_read`] to query that
-    /// offset explicitly.
+    /// Yields `None` if the stream was finished and all data has already been read.
+    /// Otherwise, yields the next segment of data. The chunk's offset will be immediately
+    /// after the last data yielded by [`Self::read`] or [`Self::read_chunk`]; use
+    /// [`Self::bytes_read`] to query that offset explicitly.
     ///
     /// For unordered reads, convert the stream into an unordered stream using
     /// [`Self::into_unordered`].
@@ -216,7 +216,7 @@ impl RecvStream {
     ///
     /// Fills `bufs` with the segments of data beginning immediately after the last data
     /// yielded by [`Self::read`], [`Self::read_chunk`], or [`Self::read_many_chunks`], or
-    /// `None` if the stream was finished.
+    /// `None` if the stream was finished and all data has already been read.
     ///
     /// Slightly more efficient than [`read`](Self::read) due to not copying. Chunk
     /// boundaries do not correspond to peer writes, and hence cannot be used as framing.
@@ -264,7 +264,7 @@ impl RecvStream {
     /// discarding all data read. Uses unordered reads to be more efficient than using
     /// `AsyncRead` would allow. `size_limit` should be set to limit worst-case memory use.
     ///
-    /// Yields an empty `Vec` if the stream is finished.
+    /// Yields an empty `Vec` if the stream is finished and all data has already been read.
     ///
     /// This operation is *not* cancel-safe. If cancelled after it has begun reading,
     /// further read operations on the stream return [`ReadError::ClosedStream`].
