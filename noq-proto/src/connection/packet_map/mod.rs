@@ -234,12 +234,12 @@ impl<T> PacketMap<T> {
             .flat_map(|span| span.values.iter_mut())
     }
 
-    /// Turns the map into an iterator over all values in ascending order of their packet numbers.
-    pub(super) fn into_values(self) -> impl Iterator<Item = T> {
+    /// Turns the map into an iterator over all entries in ascending order of their packet numbers.
+    pub(super) fn into_iter(self) -> impl Iterator<Item = (u64, T)> {
         self.runs
             .into_values()
             .chain(self.last)
-            .flat_map(|span| span.values.into_iter())
+            .flat_map(|span| (span.start..).zip(span.values))
     }
 }
 

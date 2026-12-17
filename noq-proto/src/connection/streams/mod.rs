@@ -1,7 +1,7 @@
 use alloc::collections::BinaryHeap;
+use core::cmp::Ordering;
 use core::ops::{Deref, DerefMut};
 use std::io;
-use core::cmp::Ordering;
 
 use bytes::Bytes;
 use thiserror::Error;
