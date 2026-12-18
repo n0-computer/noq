@@ -36,6 +36,7 @@ use crate::{
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     coding::{Decodable, Encodable},
     congestion::{Controller, ControllerFactory, ControllerMetrics},
+    connection::timer::{PathTimer, Timer},
     crypto::rustls::{QuicServerConfig, configured_provider},
     frame::{self, Frame, FrameStruct},
     packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PacketNumber, PartialDecode},
@@ -4374,7 +4375,13 @@ fn stream_gso() {
 fn datagram_gso() {
     let _guard = subscribe();
     let mut pair = Pair::default();
-    let (client_ch, _) = pair.connect();
+    let (client_ch, server_ch) = pair.connect();
+
+    // Flush the client's ACK before measuring. An ACK in the first GSO segment pads the rest.
+    pair.server_datagrams(server_ch)
+        .send(Bytes::new(), false)
+        .unwrap();
+    pair.drive();
 
     let initial_transmit_count = pair.client_conn_mut(client_ch).stats().transmits_tx;
     let initial_bytes = pair.client_conn_mut(client_ch).stats().udp_tx.bytes;
@@ -4557,6 +4564,65 @@ fn voluntary_ack_with_large_datagrams() {
         COUNT as u64,
         "client should have sent some ACK-only packets"
     );
+}
+
+#[test]
+fn ack_bundled_with_datagrams() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().with_deterministic_pns().connect();
+
+    // One datagram leaves the server's ACK pending.
+    pair.datagrams(Client).send(Bytes::new(), false)?;
+    pair.drive_client();
+    pair.drive_server();
+
+    let before = pair.stats(Server);
+    pair.datagrams(Server).send(Bytes::new(), false)?;
+    pair.drive_server();
+    let after = pair.stats(Server);
+    assert_eq!(after.frame_tx.acks, before.frame_tx.acks + 1);
+    assert_eq!(after.udp_tx.datagrams, before.udp_tx.datagrams + 1);
+
+    // The client hasn't seen the first ACK yet. The server should suppress a duplicate.
+    pair.datagrams(Server).send(Bytes::new(), false)?;
+    pair.drive_server();
+    assert_eq!(pair.stats(Server).frame_tx.acks, after.frame_tx.acks);
+
+    pair.drive();
+    assert_eq!(pair.stats(Server).frame_tx.acks, after.frame_tx.acks);
+    Ok(())
+}
+
+#[test]
+fn full_packet_leaves_ack_pending() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().with_deterministic_pns().connect();
+    pair.datagrams(Client).send(Bytes::new(), false)?;
+    pair.drive_client();
+    pair.drive_server();
+
+    let timer = Timer::PerPath(PathId::ZERO, PathTimer::MaxAckDelay);
+    let deadline = pair.conn(Server).timer_pending(timer).unwrap();
+    let before = pair.stats(Server);
+
+    // An ACK that doesn't fit keeps its original deadline.
+    let stream = pair.streams(Server).open(Dir::Uni).unwrap();
+    let mtu = pair.conn(Server).path_mtu(PathId::ZERO) as usize;
+    pair.send_stream(Server, stream).write(&vec![0; mtu])?;
+    let now = pair.time;
+    let packet = pair
+        .conn_mut(Server)
+        .poll_transmit(now, NonZeroUsize::MIN, &mut Vec::new())
+        .unwrap();
+    assert_eq!(packet.size, mtu);
+    assert_eq!(pair.stats(Server).frame_tx.acks, before.frame_tx.acks);
+    assert_eq!(pair.conn(Server).timer_pending(timer), Some(deadline));
+
+    // The rest of the stream data leaves room for the ACK.
+    pair.drive_server();
+    assert_eq!(pair.stats(Server).frame_tx.acks, before.frame_tx.acks + 1);
+    assert_eq!(pair.conn(Server).timer_pending(timer), None);
+    Ok(())
 }
 
 /// Test the address discovery extension on a normal setup.

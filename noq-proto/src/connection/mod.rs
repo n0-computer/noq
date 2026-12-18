@@ -1019,7 +1019,13 @@ impl Connection {
 
         let path = vacant_entry.insert(PathState { data, prev: None });
 
-        let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
+        #[cfg(test)]
+        let mut pn_space = match self.config.deterministic_packet_numbers {
+            true => PacketNumberSpace::new_deterministic(now, SpaceId::Data),
+            false => PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng),
+        };
+        #[cfg(not(test))]
+        let mut pn_space = PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
         if let Some(pn) = pn {
             pn_space.dedup.insert(pn);
         }
@@ -1690,7 +1696,7 @@ impl Connection {
                         is_multipath_negotiated,
                         &mut builder,
                         &mut self.path_stats.get_mut(*path_id).frame_tx,
-                        self.crypto_state.has_keys(space_id.encryption_level()),
+                        AckMode::Always,
                     );
                 }
 
@@ -1755,6 +1761,10 @@ impl Connection {
 
             self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
 
+            // Only ACKs and padding are non-ack-eliciting here. Close packets returned above.
+            let largest_acked = &builder.sent_frames().largest_acked;
+            let ack_only = !builder.ack_eliciting && !largest_acked.is_empty();
+
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
             // readiness while not writing any data. This degrades performance. The condition is
@@ -1762,7 +1772,7 @@ impl Connection {
             // frames aren't queued, so that lack of space in the datagram isn't the reason for just
             // writing ACKs.
             debug_assert!(
-                !(builder.sent_frames().is_ack_only(&self.streams)
+                !(ack_only
                     && !can_send.acks
                     && (can_send.other || can_send.space_specific)
                     && builder.buf.segment_size()
@@ -1774,15 +1784,21 @@ impl Connection {
                 pad_datagram |= PadDatagram::ToMinMtu;
             }
 
-            for path_id in builder.sent_frames().largest_acked.keys() {
-                self.spaces[space_id]
-                    .for_path(*path_id)
-                    .pending_acks
-                    .acks_sent();
-                self.timers.stop(
-                    Timer::PerPath(*path_id, PathTimer::MaxAckDelay),
-                    self.qlog.with_time(now),
-                );
+            if !largest_acked.is_empty() {
+                // Allow time for the peer to acknowledge this packet before repeating the ACK.
+                let rebundle_after = self.path_data(path_id).rtt.get()
+                    + self.ack_frequency.max_ack_delay_for_pto()
+                    + TIMER_GRANULARITY;
+                for &acked_path_id in largest_acked.keys() {
+                    self.spaces[space_id]
+                        .for_path(acked_path_id)
+                        .pending_acks
+                        .acks_sent(now, rebundle_after);
+                    self.timers.stop(
+                        Timer::PerPath(acked_path_id, PathTimer::MaxAckDelay),
+                        self.qlog.with_time(now),
+                    );
+                }
             }
 
             // Now we need to finish the packet.  Before we do so we need to know if we will
@@ -6146,8 +6162,7 @@ impl Connection {
         builder: &mut PacketBuilder<'a, 'b>,
     ) {
         let is_multipath_negotiated = self.is_multipath_negotiated();
-        let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
-        let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
+        let is_0rtt = builder.level == EncryptionLevel::ZeroRtt;
         let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
         let space = &mut self.spaces[space_id];
         let path = &mut self.paths.get_mut(&path_id).expect("known path").data;
@@ -6186,10 +6201,8 @@ impl Connection {
         }
 
         // ACK
-        if !scheduling_info.is_abandoned
-            && scheduling_info.can_send_data
-            && scheduling_info.status_allows_data
-        {
+        let can_send_acks = scheduling_info.can_send_data && scheduling_info.status_allows_data;
+        if can_send_acks {
             for (path_id, pns) in space
                 .number_spaces
                 .iter_mut()
@@ -6204,7 +6217,7 @@ impl Connection {
                     is_multipath_negotiated,
                     builder,
                     stats,
-                    space_has_keys,
+                    AckMode::Always,
                 );
             }
         }
@@ -6648,9 +6661,35 @@ impl Connection {
                 scheduling_info.status_allows_data,
             );
         }
+
+        // Use spare room for delayed ACKs to avoid sending a separate packet when the timer fires.
+        if can_send_acks
+            && builder.level == EncryptionLevel::OneRtt
+            && builder.ack_eliciting
+            && builder.frame_space_remaining() > 0
+        {
+            // A PATH_ACK can acknowledge packets received on another path.
+            for (path_id, pns) in space.number_spaces.iter_mut() {
+                if pns.pending_acks.can_bundle(now)
+                    && !builder.sent_frames().largest_acked.contains_key(path_id)
+                {
+                    Self::populate_acks(
+                        now,
+                        self.receiving_ecn,
+                        *path_id,
+                        space_id,
+                        pns,
+                        is_multipath_negotiated,
+                        builder,
+                        stats,
+                        AckMode::IfSpaceAllows,
+                    );
+                }
+            }
+        }
     }
 
-    /// Write pending ACKs into a buffer
+    /// Write pending ACK ranges for `path_id` as a single frame
     fn populate_acks<'a, 'b>(
         now: Instant,
         receiving_ecn: bool,
@@ -6660,10 +6699,9 @@ impl Connection {
         is_multipath_negotiated: bool,
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
-        space_has_keys: bool,
+        mode: AckMode,
     ) {
-        // 0-RTT packets must never carry acks (which would have to be of handshake packets)
-        debug_assert!(space_has_keys, "tried to send ACK in 0-RTT");
+        debug_assert_ne!(builder.level, EncryptionLevel::ZeroRtt);
 
         debug_assert!(
             is_multipath_negotiated || path_id == PathId::ZERO,
@@ -6692,10 +6730,15 @@ impl Connection {
         if is_multipath_negotiated && space_id == SpaceId::Data {
             if !ranges.is_empty() {
                 let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
-                builder.write_frame(frame, stats);
+                if mode == AckMode::Always || frame.size() <= builder.frame_space_remaining() {
+                    builder.write_frame(frame, stats);
+                }
             }
         } else {
-            builder.write_frame(frame::Ack::encoder(delay, ranges, ecn), stats);
+            let frame = frame::Ack::encoder(delay, ranges, ecn);
+            if mode == AckMode::Always || frame.size() <= builder.frame_space_remaining() {
+                builder.write_frame(frame, stats);
+            }
         }
     }
 
@@ -7708,6 +7751,14 @@ const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE + 32;
 const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
     1 + 4 + 1 + MAX_CID_SIZE + 1 + MAX_CID_SIZE + VarInt::from_u32(u16::MAX as u32).size() + 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckMode {
+    /// The caller must leave room for the ACK.
+    Always,
+    /// Leave the ACK pending if the frame doesn't fit.
+    IfSpaceAllows,
+}
+
 #[derive(Default)]
 struct SentFrames {
     retransmits: ThinRetransmits,
@@ -7715,21 +7766,11 @@ struct SentFrames {
     /// The packet number of the largest acknowledged packet for each path
     largest_acked: FxHashMap<PathId, u64>,
     stream_frames: StreamMetaVec,
-    /// Whether the packet contains non-retransmittable frames (like datagrams)
-    non_retransmits: bool,
     /// If the datagram containing these frames should be padded to the min MTU
     requires_padding: bool,
 }
 
 impl SentFrames {
-    /// Returns whether the packet contains only ACKs
-    fn is_ack_only(&self, streams: &StreamsState) -> bool {
-        !self.largest_acked.is_empty()
-            && !self.non_retransmits
-            && self.stream_frames.is_empty()
-            && self.retransmits.is_empty(streams)
-    }
-
     fn retransmits_mut(&mut self) -> &mut Retransmits {
         self.retransmits.get_or_create()
     }
@@ -7747,15 +7788,12 @@ impl SentFrames {
                     self.largest_acked.insert(PathId::ZERO, max);
                 }
             }
-            Close(_) => { /* non retransmittable, but after this we don't really care */ }
-            PathResponse(_) => self.non_retransmits = true,
+            Close(_) | PathResponse(_) | Ping(_) | ImmediateAck(_) | PathChallenge(_)
+            | Datagram(_) | NewToken(_) => {}
             HandshakeDone(_) => self.retransmits_mut().handshake_done = true,
             ReachOut(frame) => self.retransmits_mut().reach_out.push(frame),
             ObservedAddr(_) => self.path_retransmits.observed_address = true,
-            Ping(_) => self.non_retransmits = true,
-            ImmediateAck(_) => self.non_retransmits = true,
             AckFrequency(_) => self.retransmits_mut().ack_frequency = true,
-            PathChallenge(_) => self.non_retransmits = true,
             Crypto(crypto) => self.retransmits_mut().crypto.push_back(crypto),
             PathAbandon(path_abandon) => {
                 self.retransmits_mut()
@@ -7791,8 +7829,6 @@ impl SentFrames {
                 .retransmits_mut()
                 .retire_cids
                 .push((retire_cid.path_id.unwrap_or_default(), retire_cid.sequence)),
-            Datagram(_) => self.non_retransmits = true,
-            NewToken(_) => {}
             AddAddress(add_address) => {
                 self.retransmits_mut().add_address.insert(add_address);
             }

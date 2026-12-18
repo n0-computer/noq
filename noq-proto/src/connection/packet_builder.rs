@@ -32,7 +32,7 @@ pub(super) struct PacketBuilder<'a, 'b> {
     /// frames
     pub(super) min_size: usize,
     pub(super) tag_len: usize,
-    level: EncryptionLevel,
+    pub(super) level: EncryptionLevel,
     pub(super) _span: tracing::span::EnteredSpan,
     qlog: QlogSentPacket,
     sent_frames: SentFrames,
