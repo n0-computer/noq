@@ -1,13 +1,33 @@
+use std::num::NonZeroUsize;
+
 use clap::{Parser, Subcommand};
 use tracing::error;
 use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use perf::{client, server};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
-    let opt = Cli::parse();
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+fn main() {
+    let opt = Cli::parse();
+    let mut builder = match opt.threads.get() {
+        1 => tokio::runtime::Builder::new_current_thread(),
+        threads => {
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            builder.worker_threads(threads);
+            builder
+        }
+    };
+    let runtime = builder
+        .enable_all()
+        .build()
+        .expect("building the tokio runtime");
+    runtime.block_on(run(opt));
+}
+
+async fn run(opt: Cli) {
     let registry = tracing_subscriber::registry();
     #[cfg(feature = "tokio-console")]
     let registry = registry.with(console_subscriber::spawn());
@@ -33,6 +53,11 @@ async fn main() {
 #[derive(Parser)]
 #[clap(long_about = None)]
 struct Cli {
+    /// Number of tokio worker threads
+    ///
+    /// With 1, perf runs on a single-threaded runtime.
+    #[clap(long, global = true, default_value = "1")]
+    threads: NonZeroUsize,
     #[command(subcommand)]
     command: Commands,
 }
