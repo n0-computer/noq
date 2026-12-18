@@ -222,12 +222,7 @@ pub(super) enum EncodableFrame<'a> {
 }
 
 impl<'a> EncodableFrame<'a> {
-    /// Returns whether this frame makes the packet ack-eliciting.
-    ///
-    /// A packet is ack-eliciting if it contains at least one frame other than
-    /// ACK, PATH_ACK, CONNECTION_CLOSE or PADDING.
-    ///
-    /// Keep this in sync with [`Frame::is_ack_eliciting`] on the receive side.
+    /// Whether this frame elicits an ACK. Keep in sync with [`Frame::is_ack_eliciting`].
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         match self {
             EncodableFrame::PathAck(_) | EncodableFrame::Ack(_) | EncodableFrame::Close(_) => false,
@@ -524,9 +519,7 @@ impl Frame {
         }
     }
 
-    /// Returns whether this frame makes the received packet ack-eliciting.
-    ///
-    /// Keep this in sync with [`EncodableFrame::is_ack_eliciting`] on the send side.
+    /// Whether this frame elicits an ACK. Keep in sync with [`EncodableFrame::is_ack_eliciting`].
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(
             *self,
@@ -1083,7 +1076,6 @@ impl<'a> PathAckEncoder<'a> {
         }
     }
 
-    /// Returns the exact encoded size, including the frame type and path ID.
     pub(crate) fn size(&self) -> usize {
         self.get_type().size()
             + self.path_id.size()
@@ -1203,30 +1195,25 @@ impl<'a> AckEncoder<'a> {
         }
     }
 
-    /// Returns the exact encoded size, including the frame type.
     pub(crate) fn size(&self) -> usize {
         self.get_type().size() + ack_fields_size(self.delay, self.ranges, self.ecn)
     }
 }
 
-/// Returns the encoded size of the fields that ACK and PATH_ACK share.
-///
-/// Keep this in sync with both encoders. An underestimate overflows the packet
-/// buffer, and an overestimate skips ACKs that would fit.
+/// Encoded size of the fields common to ACK and PATH_ACK
 fn ack_fields_size(delay: u64, ranges: &ArrayRangeSet, ecn: Option<&EcnCounts>) -> usize {
     let mut rest = ranges.iter().rev();
     let Some(first) = rest.next() else {
         return 0;
     };
-    // The highest range sets the largest acknowledged packet number. The range
-    // count only includes the additional ranges that follow it.
+    // ACK Range Count excludes the first range.
     let mut size = VarInt(first.end - 1).size()
         + VarInt(delay).size()
         + VarInt(ranges.range_count() as u64 - 1).size()
         + VarInt(first.end - first.start - 1).size();
     let mut prev = first.start;
     for block in rest {
-        // Both gap and range lengths are encoded as the number of packets minus one.
+        // Gap and range lengths are zero-based on the wire.
         size += VarInt(prev - block.end - 1).size() + VarInt(block.end - block.start - 1).size();
         prev = block.start;
     }
@@ -2691,7 +2678,7 @@ mod test {
             ect1: 1 << 61,
             ce: 1 << 61,
         };
-        // Exercise short and eight-byte varints, including the path ID and gaps.
+        // Vary the varint widths of path IDs, delays, ranges and gaps.
         for (path, delay, stride) in [(PathId(300), 5, 1000), (PathId::MAX, 1 << 61, 1 << 40)] {
             let mut ranges = ArrayRangeSet::new();
             for i in 0..100u64 {

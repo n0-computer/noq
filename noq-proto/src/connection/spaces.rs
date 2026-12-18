@@ -1164,9 +1164,7 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
-    /// Earliest time we may bundle an ACK with other frames.
-    ///
-    /// This never schedules a transmission or delays an ACK that's due.
+    /// Earliest time to bundle an ACK in an outgoing packet. Independent of the ACK deadline.
     next_bundle: Option<Instant>,
 }
 
@@ -1217,9 +1215,7 @@ impl PendingAcks {
         self.immediate_ack_required && !self.ranges.is_empty()
     }
 
-    /// Returns whether a packet sent for other frames may also carry an ACK.
-    ///
-    /// This can be true even when [`Self::can_send`] is false.
+    /// Whether we can include an ACK in a packet we're already sending
     pub(super) fn can_bundle(&self, now: Instant) -> bool {
         !self.ranges.is_empty() && self.next_bundle.is_some_and(|at| at <= now)
     }
@@ -1265,7 +1261,7 @@ impl PendingAcks {
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
             self.earliest_ack_eliciting_since_last_ack_sent = Some(now);
-            // A new packet to acknowledge ends the wait that `acks_sent` set.
+            // A new ack-eliciting packet ends the wait to bundle again.
             self.next_bundle = Some(now);
             return true;
         }
@@ -1310,13 +1306,10 @@ impl PendingAcks {
         }
     }
 
-    /// Resets the ACK counters and the max_ack_delay deadline after an ACK is written.
+    /// Record that we sent an ACK covering all pending ranges
     ///
-    /// The ranges stay pending in case the ACK is lost. They can be bundled again after
-    /// `rebundle_after`, or as soon as a new ack-eliciting packet arrives.
+    /// Keep the ranges in case this ACK is lost.
     pub(super) fn acks_sent(&mut self, now: Instant, rebundle_after: Duration) {
-        // We can reset all counters because the encoder includes every retained range.
-        // Revisit this if we ever send only the ranges that fit.
         self.immediate_ack_required = false;
         self.ack_eliciting_since_last_ack_sent = 0;
         self.non_ack_eliciting_since_last_ack_sent = 0;

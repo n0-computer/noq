@@ -1761,8 +1761,7 @@ impl Connection {
 
             self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
 
-            // CONNECTION_CLOSE packets returned above, so a packet with an ACK that
-            // elicits no ACK holds only ACKs and padding.
+            // Only ACKs and padding are non-ack-eliciting here. Close packets returned above.
             let ack_only =
                 !builder.ack_eliciting && !builder.sent_frames().largest_acked.is_empty();
 
@@ -1785,10 +1784,7 @@ impl Connection {
                 pad_datagram |= PadDatagram::ToMinMtu;
             }
 
-            // Let the peer acknowledge this packet before we bundle the same ranges again:
-            // one RTT of the sending path plus the peer's max_ack_delay. The peer never
-            // acknowledges an ACK-only packet, so its ranges are bundled again afterwards.
-            // A new ack-eliciting packet ends the wait early.
+            // Give the peer time to acknowledge this packet before bundling the same ranges again.
             let rebundle_after = self.path_data(path_id).rtt.get()
                 + self.ack_frequency.max_ack_delay_for_pto()
                 + TIMER_GRANULARITY;
@@ -6664,15 +6660,9 @@ impl Connection {
             );
         }
 
-        // Use the space left after the other frames for delayed ACKs. This can save the
-        // ACK-only packet that MaxAckDelay sends. Only 1-RTT packets qualify, because
-        // Initial and Handshake ACKs are always due at once. Only ack-eliciting packets
-        // qualify, so the peer acknowledges the ACK and we never create an ACK-only packet.
-        // A STREAM frame without a length fills the packet, so no ACK follows one. An ACK
-        // in the first GSO segment pads the other segments of the batch.
+        // Use spare room for delayed ACKs to avoid sending a separate packet when the timer fires.
         if can_send_acks && builder.level == EncryptionLevel::OneRtt && builder.ack_eliciting {
-            // A PATH_ACK can acknowledge a different path from the one we're sending on.
-            // Skip paths we already acknowledged earlier in this packet.
+            // A PATH_ACK can acknowledge packets received on another path.
             for (path_id, pns) in space.number_spaces.iter_mut() {
                 if pns.pending_acks.can_bundle(now)
                     && !builder.sent_frames().largest_acked.contains_key(path_id)
@@ -6693,10 +6683,7 @@ impl Connection {
         }
     }
 
-    /// Writes an ACK or PATH_ACK for all pending ranges on `path_id`.
-    ///
-    /// Requires at least one pending range. [`AckMode`] decides what happens if the
-    /// frame does not fit.
+    /// Write pending ACK ranges for `path_id` as a single frame
     fn populate_acks<'a, 'b>(
         now: Instant,
         receiving_ecn: bool,
@@ -6708,7 +6695,6 @@ impl Connection {
         stats: &mut FrameStats,
         mode: AckMode,
     ) {
-        // ACK frames are forbidden in 0-RTT packets.
         debug_assert_ne!(builder.level, EncryptionLevel::ZeroRtt);
 
         debug_assert!(
@@ -7759,12 +7745,11 @@ const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE + 32;
 const MAX_HANDSHAKE_OR_0RTT_HEADER_SIZE: usize =
     1 + 4 + 1 + MAX_CID_SIZE + 1 + MAX_CID_SIZE + VarInt::from_u32(u16::MAX as u32).size() + 4;
 
-/// How [`Connection::populate_acks`] treats an ACK that may not fit the packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AckMode {
-    /// Writes the ACK without a size check. The packet buffer panics if it does not fit.
+    /// The caller must leave room for the ACK.
     Always,
-    /// Writes the ACK only if it fits, else leaves it pending.
+    /// Leave the ACK pending if the frame doesn't fit.
     IfSpaceAllows,
 }
 

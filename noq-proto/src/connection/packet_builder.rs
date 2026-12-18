@@ -24,7 +24,6 @@ pub(super) struct PacketBuilder<'a, 'b> {
     pub(super) space: SpaceId,
     path: PathId,
     pub(super) partial_encode: PartialEncode,
-    /// Whether any frame written so far elicits an ACK.
     pub(super) ack_eliciting: bool,
     pub(super) packet_number: u64,
     /// Is this packet allowed to be coalesced?

@@ -4377,8 +4377,7 @@ fn datagram_gso() {
     let mut pair = Pair::default();
     let (client_ch, server_ch) = pair.connect();
 
-    // Prompt the client to send its ACK before we count bytes. An ACK in the first
-    // GSO segment would increase the segment size and add padding to the rest.
+    // Flush the client's ACK before measuring. An ACK in the first GSO segment pads the rest.
     pair.server_datagrams(server_ch)
         .send(Bytes::new(), false)
         .unwrap();
@@ -4572,7 +4571,7 @@ fn ack_bundled_with_datagrams() -> TestResult {
     let _guard = subscribe();
     let mut pair = ConnPair::builder().with_deterministic_pns().connect();
 
-    // One packet leaves the ACK pending until the server replies or the timer fires.
+    // One datagram leaves the server's ACK pending.
     pair.datagrams(Client).send(Bytes::new(), false)?;
     pair.drive_client();
     pair.drive_server();
@@ -4584,8 +4583,7 @@ fn ack_bundled_with_datagrams() -> TestResult {
     assert_eq!(after.frame_tx.acks, before.frame_tx.acks + 1);
     assert_eq!(after.udp_tx.datagrams, before.udp_tx.datagrams + 1);
 
-    // The client hasn't seen the reply yet, so the ranges are still pending.
-    // Sending another datagram right away shouldn't repeat the ACK.
+    // The client hasn't seen the first ACK yet. The server should suppress a duplicate.
     pair.datagrams(Server).send(Bytes::new(), false)?;
     pair.drive_server();
     assert_eq!(pair.stats(Server).frame_tx.acks, after.frame_tx.acks);
@@ -4607,7 +4605,7 @@ fn full_packet_leaves_ack_pending() -> TestResult {
     let deadline = pair.conn(Server).timer_pending(timer).unwrap();
     let before = pair.stats(Server);
 
-    // Fill the packet with stream data. The ACK must keep its original deadline.
+    // An ACK that doesn't fit keeps its original deadline.
     let stream = pair.streams(Server).open(Dir::Uni).unwrap();
     let mtu = pair.conn(Server).path_mtu(PathId::ZERO) as usize;
     pair.send_stream(Server, stream).write(&vec![0; mtu])?;
@@ -4620,7 +4618,7 @@ fn full_packet_leaves_ack_pending() -> TestResult {
     assert_eq!(pair.stats(Server).frame_tx.acks, before.frame_tx.acks);
     assert_eq!(pair.conn(Server).timer_pending(timer), Some(deadline));
 
-    // The remaining stream data leaves room for the ACK in the next packet.
+    // The rest of the stream data leaves room for the ACK.
     pair.drive_server();
     assert_eq!(pair.stats(Server).frame_tx.acks, before.frame_tx.acks + 1);
     assert_eq!(pair.conn(Server).timer_pending(timer), None);

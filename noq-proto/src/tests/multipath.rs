@@ -99,13 +99,11 @@ fn path_ack_bundled_with_datagram() -> TestResult {
     let mut builder = ConnPair::builder()
         .enable_multipath()
         .with_deterministic_pns();
-    // With this seed, path 1 skipped a packet number before the DATAGRAM when new
-    // paths ignored `deterministic_packet_numbers`. The gap forced an immediate ACK.
+    // With this seed, path 1 would normally skip a packet number just before the DATAGRAM.
     builder.client_endpoint_cfg.rng_seed(Some([54; 32]));
     let mut pair = builder.connect();
 
-    // Steer the client's datagram onto a new path so the server has to check
-    // for pending ACKs beyond path zero.
+    // Send the datagram on path 1 so the server has to bundle a PATH_ACK for it.
     pair.set_path_status(Client, PathId::ZERO, PathStatus::Backup)?;
     let server_addr = pair.routes.public_server_addr();
     let path_1 = pair.open_path(
@@ -232,8 +230,7 @@ fn multipath_cid_rotation() {
         })
         .connect();
 
-    // Measure each round from the handshake, when the server issued its first CIDs.
-    // By the time connect() returns, a delayed ACK may have advanced the clock.
+    // CID lifetimes start during the handshake. A delayed ACK can advance the clock in connect().
     let mut round: u64 = 1;
     let mut stop = pair.epoch;
     let end = pair.epoch + 5 * CID_TIMEOUT;
@@ -2565,7 +2562,7 @@ fn path_open_challenge_lost() -> TestResult {
     info!("dropping client's packet");
     pair.server.inbound.clear();
 
-    // A PTO probe can wake the client before the next challenge is due.
+    // A PTO can wake the client before the challenge timer fires.
     let retry = Timer::PerPath(path_id, PathTimer::PathChallengeLost);
 
     // Drop the 2nd PATH_CHALLENGE
