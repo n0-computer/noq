@@ -149,10 +149,6 @@ impl PacketSpace {
             .number_spaces
             .values()
             .any(|pns| pns.pending_acks.can_send());
-        let probing_frames = self
-            .number_spaces
-            .get(&path_id)
-            .is_some_and(|s| !s.pending_path_responses.is_empty());
         let space_specific = self
             .number_spaces
             .get(&path_id)
@@ -161,7 +157,10 @@ impl PacketSpace {
         SendableFrames {
             acks,
             close: false,
-            probing_frames,
+            // On-path PATH_RESPONSEs are checked in `Connection::can_send_1rtt`. Off-path ones
+            // are sent by `Connection::poll_transmit_off_path`, and must not make this path
+            // build empty packets while they wait for their socket.
+            probing_frames: false,
             space_specific,
             other,
         }
