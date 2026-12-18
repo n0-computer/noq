@@ -1762,8 +1762,8 @@ impl Connection {
             self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
 
             // Only ACKs and padding are non-ack-eliciting here. Close packets returned above.
-            let ack_only =
-                !builder.ack_eliciting && !builder.sent_frames().largest_acked.is_empty();
+            let largest_acked = &builder.sent_frames().largest_acked;
+            let ack_only = !builder.ack_eliciting && !largest_acked.is_empty();
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -1784,19 +1784,21 @@ impl Connection {
                 pad_datagram |= PadDatagram::ToMinMtu;
             }
 
-            // Give the peer time to acknowledge this packet before bundling the same ranges again.
-            let rebundle_after = self.path_data(path_id).rtt.get()
-                + self.ack_frequency.max_ack_delay_for_pto()
-                + TIMER_GRANULARITY;
-            for acked_path_id in builder.sent_frames().largest_acked.keys() {
-                self.spaces[space_id]
-                    .for_path(*acked_path_id)
-                    .pending_acks
-                    .acks_sent(now, rebundle_after);
-                self.timers.stop(
-                    Timer::PerPath(*acked_path_id, PathTimer::MaxAckDelay),
-                    self.qlog.with_time(now),
-                );
+            if !largest_acked.is_empty() {
+                // Allow time for the peer to acknowledge this packet before repeating the ACK.
+                let rebundle_after = self.path_data(path_id).rtt.get()
+                    + self.ack_frequency.max_ack_delay_for_pto()
+                    + TIMER_GRANULARITY;
+                for &acked_path_id in largest_acked.keys() {
+                    self.spaces[space_id]
+                        .for_path(acked_path_id)
+                        .pending_acks
+                        .acks_sent(now, rebundle_after);
+                    self.timers.stop(
+                        Timer::PerPath(acked_path_id, PathTimer::MaxAckDelay),
+                        self.qlog.with_time(now),
+                    );
+                }
             }
 
             // Now we need to finish the packet.  Before we do so we need to know if we will
@@ -6661,7 +6663,11 @@ impl Connection {
         }
 
         // Use spare room for delayed ACKs to avoid sending a separate packet when the timer fires.
-        if can_send_acks && builder.level == EncryptionLevel::OneRtt && builder.ack_eliciting {
+        if can_send_acks
+            && builder.level == EncryptionLevel::OneRtt
+            && builder.ack_eliciting
+            && builder.frame_space_remaining() > 0
+        {
             // A PATH_ACK can acknowledge packets received on another path.
             for (path_id, pns) in space.number_spaces.iter_mut() {
                 if pns.pending_acks.can_bundle(now)

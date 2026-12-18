@@ -1203,9 +1203,7 @@ impl<'a> AckEncoder<'a> {
 /// Encoded size of the fields common to ACK and PATH_ACK
 fn ack_fields_size(delay: u64, ranges: &ArrayRangeSet, ecn: Option<&EcnCounts>) -> usize {
     let mut rest = ranges.iter().rev();
-    let Some(first) = rest.next() else {
-        return 0;
-    };
+    let first = rest.next().expect("ACK must contain at least one range");
     // ACK Range Count excludes the first range.
     let mut size = VarInt(first.end - 1).size()
         + VarInt(delay).size()
