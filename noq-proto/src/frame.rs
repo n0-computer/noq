@@ -222,11 +222,10 @@ pub(super) enum EncodableFrame<'a> {
 }
 
 impl<'a> EncodableFrame<'a> {
-    /// Whether this frame elicits an ACK from the peer.
+    /// Returns whether this frame makes the packet ack-eliciting.
     ///
-    /// A packet elicits an ACK if it contains at least one frame other than
-    /// ACK, PATH_ACK, CONNECTION_CLOSE or PADDING. For example, OBSERVED_ADDR
-    /// elicits an ACK even when sent alone.
+    /// A packet is ack-eliciting if it contains at least one frame other than
+    /// ACK, PATH_ACK, CONNECTION_CLOSE or PADDING.
     ///
     /// Keep this in sync with [`Frame::is_ack_eliciting`] on the receive side.
     pub(crate) fn is_ack_eliciting(&self) -> bool {
@@ -525,9 +524,9 @@ impl Frame {
         }
     }
 
-    /// Whether this frame makes the received packet ack-eliciting.
+    /// Returns whether this frame makes the received packet ack-eliciting.
     ///
-    /// See [`EncodableFrame::is_ack_eliciting`] for the corresponding send-side rules.
+    /// Keep this in sync with [`EncodableFrame::is_ack_eliciting`] on the send side.
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(
             *self,
@@ -1084,7 +1083,7 @@ impl<'a> PathAckEncoder<'a> {
         }
     }
 
-    /// Exact size in bytes, including the frame type and path ID.
+    /// Returns the exact encoded size, including the frame type and path ID.
     pub(crate) fn size(&self) -> usize {
         self.get_type().size()
             + self.path_id.size()
@@ -1204,16 +1203,16 @@ impl<'a> AckEncoder<'a> {
         }
     }
 
-    /// Exact size in bytes, including the frame type.
+    /// Returns the exact encoded size, including the frame type.
     pub(crate) fn size(&self) -> usize {
         self.get_type().size() + ack_fields_size(self.delay, self.ranges, self.ecn)
     }
 }
 
-/// Counts the bytes shared by the ACK and PATH_ACK formats.
+/// Returns the encoded size of the fields that ACK and PATH_ACK share.
 ///
-/// Keep this in sync with both encoders. Underestimating can overflow the packet
-/// buffer. Overestimating can prevent bundling even when there's room.
+/// Keep this in sync with both encoders. An underestimate overflows the packet
+/// buffer, and an overestimate skips ACKs that would fit.
 fn ack_fields_size(delay: u64, ranges: &ArrayRangeSet, ecn: Option<&EcnCounts>) -> usize {
     let mut rest = ranges.iter().rev();
     let Some(first) = rest.next() else {

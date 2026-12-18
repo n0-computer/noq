@@ -36,6 +36,7 @@ use crate::{
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     coding::{Decodable, Encodable},
     congestion::{Controller, ControllerFactory, ControllerMetrics},
+    connection::timer::{PathTimer, Timer},
     crypto::rustls::{QuicServerConfig, configured_provider},
     frame::{self, Frame, FrameStruct},
     packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PacketNumber, PartialDecode},
@@ -4596,8 +4597,6 @@ fn ack_bundled_with_datagrams() -> TestResult {
 
 #[test]
 fn full_packet_leaves_ack_pending() -> TestResult {
-    use crate::connection::timer::{PathTimer, Timer};
-
     let _guard = subscribe();
     let mut pair = ConnPair::builder().with_deterministic_pns().connect();
     pair.datagrams(Client).send(Bytes::new(), false)?;

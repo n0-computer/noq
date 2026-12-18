@@ -99,8 +99,8 @@ fn path_ack_bundled_with_datagram() -> TestResult {
     let mut builder = ConnPair::builder()
         .enable_multipath()
         .with_deterministic_pns();
-    // Reproduces a gap before the DATAGRAM if path 1 ignores the deterministic
-    // packet number setting. The gap triggers an immediate ACK.
+    // With this seed, path 1 skipped a packet number before the DATAGRAM when new
+    // paths ignored `deterministic_packet_numbers`. The gap forced an immediate ACK.
     builder.client_endpoint_cfg.rng_seed(Some([54; 32]));
     let mut pair = builder.connect();
 

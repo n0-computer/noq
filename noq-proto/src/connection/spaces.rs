@@ -1217,7 +1217,7 @@ impl PendingAcks {
         self.immediate_ack_required && !self.ranges.is_empty()
     }
 
-    /// Whether we may add an ACK to a packet we're already sending.
+    /// Returns whether a packet sent for other frames may also carry an ACK.
     ///
     /// This can be true even when [`Self::can_send`] is false.
     pub(super) fn can_bundle(&self, now: Instant) -> bool {
@@ -1265,8 +1265,7 @@ impl PendingAcks {
         // Arm max_ack_delay timer if necessary
         if self.earliest_ack_eliciting_since_last_ack_sent.is_none() && !self.can_send() {
             self.earliest_ack_eliciting_since_last_ack_sent = Some(now);
-            // We have something new to acknowledge, so the next outgoing packet
-            // can include an ACK even if the wait set by `acks_sent` hasn't elapsed.
+            // A new packet to acknowledge ends the wait that `acks_sent` set.
             self.next_bundle = Some(now);
             return true;
         }
@@ -1311,12 +1310,10 @@ impl PendingAcks {
         }
     }
 
-    /// Resets the ACK counters and deadline after writing an ACK.
+    /// Resets the ACK counters and the max_ack_delay deadline after an ACK is written.
     ///
-    /// If a bundled ACK didn't fit, skip this call so the original deadline still applies.
-    ///
-    /// Keep the ranges in case the ACK is lost, but wait `rebundle_after` before
-    /// bundling them again unless a new ack-eliciting packet arrives.
+    /// The ranges stay pending in case the ACK is lost. They can be bundled again after
+    /// `rebundle_after`, or as soon as a new ack-eliciting packet arrives.
     pub(super) fn acks_sent(&mut self, now: Instant, rebundle_after: Duration) {
         // We can reset all counters because the encoder includes every retained range.
         // Revisit this if we ever send only the ranges that fit.

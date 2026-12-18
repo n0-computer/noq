@@ -585,7 +585,10 @@ impl ConnPairBuilder {
         self
     }
 
-    /// Avoid random gaps that would trigger immediate ACKs in delayed ACK tests.
+    /// Disables packet number skipping on both sides.
+    ///
+    /// A skipped number looks like a gap and triggers an immediate ACK, which breaks
+    /// delayed ACK tests.
     pub(super) fn with_deterministic_pns(mut self) -> Self {
         self.client_transport_cfg.deterministic_packet_numbers(true);
         self.server_transport_cfg.deterministic_packet_numbers(true);
