@@ -557,7 +557,7 @@ impl Endpoint {
             .map_err(|failure| self.abort_accept(*failure, buf))
     }
 
-    /// Begins accepting this incoming connection, deferring the handshake to [`PendingAccept`]
+    /// Begins accepting this incoming connection, deferring the handshake to [`PendingAccept`].
     ///
     /// The handshake does not need the endpoint. Datagrams routed to the connection before it
     /// completes must be passed to the connection afterwards. If it fails, call [`abort_accept`].
@@ -697,7 +697,7 @@ impl Endpoint {
         Ok((ch, pending))
     }
 
-    /// Removes a connection whose [`PendingAccept::complete`] failed
+    /// Removes a connection whose [`PendingAccept::complete`] failed.
     ///
     /// Returns the same error as a failed [`accept`].
     ///
@@ -1262,7 +1262,7 @@ pub enum DatagramEvent {
     Response(Transmit),
 }
 
-/// An incoming connection registered by [`Endpoint::begin_accept`], awaiting its handshake
+/// An incoming connection registered by [`Endpoint::begin_accept`], awaiting its handshake.
 #[must_use = "a pending accept must be completed"]
 #[derive(derive_more::Debug)]
 pub struct PendingAccept {
@@ -1284,7 +1284,7 @@ pub struct PendingAccept {
 }
 
 impl PendingAccept {
-    /// Processes the client's first packet and the datagrams buffered with it
+    /// Processes the client's first packet and the datagrams buffered with it.
     ///
     /// # Errors
     ///
@@ -1331,7 +1331,7 @@ impl PendingAccept {
     }
 }
 
-/// A failed [`PendingAccept::complete`], to be passed to [`Endpoint::abort_accept`]
+/// A failed [`PendingAccept::complete`], to be passed to [`Endpoint::abort_accept`].
 #[must_use = "a failed accept must be passed to `Endpoint::abort_accept`"]
 #[derive(derive_more::Debug)]
 pub struct AcceptFailure {

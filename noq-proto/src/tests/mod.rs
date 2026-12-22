@@ -1264,9 +1264,9 @@ fn alpn_mismatch() {
 #[test]
 fn begin_accept_with_datagrams_while_pending() {
     let _guard = subscribe();
-    let mut pair = Pair::default();
+    let (mut pair, client_cfg) = ConnPair::builder().build_pair();
     pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
-    let client_ch = pair.begin_connect(client_config());
+    let client_ch = pair.begin_connect(client_cfg);
     while pair.server.waiting_incoming.is_empty() {
         assert!(pair.step());
     }
