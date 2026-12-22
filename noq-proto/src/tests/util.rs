@@ -37,7 +37,7 @@ use crate::{
     MultipathNotNegotiated, NetworkChangeHint, PathAbandonReason, PathError, PathId, PathStats,
     PathStatus, RecvStream, SendStream, ServerConfig, SetPathStatusError, Side, StreamId, Streams,
     SystemTime, TokenLog, TokenReuseError, Transmit, TransportConfig, VarInt,
-    congestion::Controller, n0_nat_traversal,
+    config::MtuDiscoveryConfig, congestion::Controller, n0_nat_traversal,
 };
 
 pub(super) const DEFAULT_MTU: usize = 1452;
@@ -521,7 +521,7 @@ impl Connection {
 /// A builder for [`ConnPair`], because there are too many with_* methods.
 ///
 /// Long-term we should probably aim to remove all the other constructors.
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub(super) struct ConnPairBuilder {
     latency: Option<Duration>,
     mtu: Option<usize>,
@@ -530,6 +530,10 @@ pub(super) struct ConnPairBuilder {
     pub(super) server_endpoint_cfg: EndpointConfig,
     pub(super) client_endpoint_cfg: EndpointConfig,
     server_cfg: Option<ServerConfig>,
+    #[debug(skip)]
+    server_crypto: Option<QuicServerConfig>,
+    #[debug(skip)]
+    client_crypto: Option<QuicClientConfig>,
     routes: Option<Routing>,
     key_updates: bool,
 }
@@ -540,6 +544,7 @@ impl Default for ConnPairBuilder {
         let mut transport_cfg = TransportConfig {
             // Assume a low-latency connection so pacing doesn't interfere with the test
             initial_rtt: Duration::from_millis(10),
+            mtu_discovery_config: None,
             ..Default::default()
         };
         #[cfg(feature = "qlog")]
@@ -552,6 +557,8 @@ impl Default for ConnPairBuilder {
             server_endpoint_cfg: Default::default(),
             client_endpoint_cfg: Default::default(),
             server_cfg: None,
+            server_crypto: None,
+            client_crypto: None,
             routes: None,
             key_updates: false,
         }
@@ -598,10 +605,15 @@ impl ConnPairBuilder {
         self
     }
 
-    /// Disables MTUD discovery.
-    pub(super) fn disable_mtud_discovery(mut self) -> Self {
-        self.server_transport_cfg.mtu_discovery_config(None);
-        self.client_transport_cfg.mtu_discovery_config(None);
+    /// Enables MTU discovery.
+    ///
+    /// Most tests don't need MTU discovery and this adds more packets that flow between the
+    /// pairs, polluting the logs from what is relevant.
+    pub(super) fn enable_mtud(mut self) -> Self {
+        self.server_transport_cfg
+            .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
+        self.client_transport_cfg
+            .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
         self
     }
 
@@ -634,6 +646,18 @@ impl ConnPairBuilder {
         self
     }
 
+    /// Sets the server's TLS configuration.
+    pub(super) fn with_server_crypto(mut self, crypto: QuicServerConfig) -> Self {
+        self.server_crypto = Some(crypto);
+        self
+    }
+
+    /// Sets the client's TLS configuration.
+    pub(super) fn with_client_crypto(mut self, crypto: QuicClientConfig) -> Self {
+        self.client_crypto = Some(crypto);
+        self
+    }
+
     /// Builds an unconnected [`Pair`] and corresponding [`ClientConfig`].
     ///
     /// This is useful if you want to construct a [`ConnPair`] while manually controlling
@@ -647,6 +671,8 @@ impl ConnPairBuilder {
             server_endpoint_cfg,
             client_endpoint_cfg,
             server_cfg,
+            server_crypto,
+            client_crypto,
             routes,
             key_updates,
         } = self;
@@ -656,14 +682,20 @@ impl ConnPairBuilder {
             server_transport_cfg.initial_key_phase_size(Some(u64::MAX));
         }
 
-        let server_cfg = server_cfg.unwrap_or(ServerConfig {
+        let mut server_cfg = server_cfg.unwrap_or(ServerConfig {
             transport: Arc::new(server_transport_cfg),
             ..server_config()
         });
-        let client_cfg = ClientConfig {
+        if let Some(crypto) = server_crypto {
+            server_cfg.crypto = Arc::new(crypto);
+        }
+        let mut client_cfg = ClientConfig {
             transport: Arc::new(client_transport_cfg),
             ..client_config()
         };
+        if let Some(crypto) = client_crypto {
+            client_cfg.crypto = Arc::new(crypto);
+        }
 
         let server = Endpoint::new(
             Arc::new(server_endpoint_cfg),
@@ -711,12 +743,9 @@ pub(super) struct ConnPair {
 }
 
 impl Default for ConnPair {
-    /// Uses the defaults from [`server_config`] and [`client_config`].
+    /// Uses the defaults from [`ConnPairBuilder`].
     fn default() -> Self {
-        let server_cfg = server_config();
-        let client_cfg = client_config();
-        let pair = Pair::new(Default::default(), server_cfg);
-        Self::connect_with(pair, client_cfg)
+        Self::builder().connect()
     }
 }
 

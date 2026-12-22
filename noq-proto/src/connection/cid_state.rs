@@ -14,10 +14,8 @@ pub(super) struct CidState {
     /// the entry.  This means one entry can expire multiple CIDs if the sequence number
     /// jumps by more than 1 between entries.
     retire_timestamp: VecDeque<CidTimestamp>,
-    /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
-    ///
-    /// This is thus also the sequence number of the next CID to be issued.
-    issued: u64,
+    /// Local connection IDs below this sequence number have been sent to the peer.
+    sent: u64,
     /// Sequence numbers of local connection IDs not yet retired by the peer
     active_seq: FxHashSet<u64>,
     /// Sequence number the peer has already retired all CIDs below at our request via
@@ -45,7 +43,7 @@ impl CidState {
         }
         let mut this = Self {
             retire_timestamp: VecDeque::new(),
-            issued,
+            sent: issued,
             active_seq,
             prev_retire_seq: 0,
             retire_seq: 0,
@@ -146,13 +144,17 @@ impl CidState {
         let Some(last_cid) = ids.last() else {
             return;
         };
-        self.issued += ids.len() as u64;
         // Record the timestamp of CID with the largest seq number
         let sequence = last_cid.sequence;
         ids.iter().for_each(|frame| {
             self.active_seq.insert(frame.sequence);
         });
         self.track_lifetime(sequence, now);
+    }
+
+    /// Records that the local connection ID with `sequence` was sent to the peer.
+    pub(crate) fn on_cid_sent(&mut self, sequence: u64) {
+        self.sent = self.sent.max(sequence.saturating_add(1));
     }
 
     /// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
@@ -168,13 +170,14 @@ impl CidState {
                 "RETIRE_CONNECTION_ID when CIDs aren't in use",
             ));
         }
-        if sequence > self.issued {
+        // Each retirement queues a replacement CID, so a peer must not retire a queued one.
+        if sequence >= self.sent {
             debug!(
                 sequence,
-                "got RETIRE_CONNECTION_ID for unissued sequence number"
+                "got RETIRE_CONNECTION_ID for unsent sequence number"
             );
             return Err(TransportError::PROTOCOL_VIOLATION(
-                "RETIRE_CONNECTION_ID for unissued sequence number",
+                "RETIRE_CONNECTION_ID for unsent sequence number",
             ));
         }
         self.active_seq.remove(&sequence);
@@ -228,4 +231,37 @@ struct CidTimestamp {
     sequence: u64,
     /// Timestamp when cid needs to be retired
     timestamp: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use assert_matches::assert_matches;
+
+    use super::*;
+    use crate::{ConnectionId, PathId, RESET_TOKEN_SIZE, TransportErrorCode};
+
+    #[test]
+    fn retirement_of_queued_cid_is_a_protocol_violation() {
+        let now = Instant::now();
+        let mut state = CidState::new(8, None, now, 1);
+        let queued: Vec<_> = (1..3)
+            .map(|sequence| IssuedCid {
+                path_id: PathId::ZERO,
+                sequence,
+                id: ConnectionId::new(&[sequence as u8; 8]),
+                reset_token: [0; RESET_TOKEN_SIZE].into(),
+            })
+            .collect();
+        state.new_cids(&queued, now);
+
+        assert_matches!(state.on_cid_retirement(0, 3), Ok(_));
+        for issued in &queued {
+            assert_matches!(
+                state.on_cid_retirement(issued.sequence, 3),
+                Err(err) if err.code == TransportErrorCode::PROTOCOL_VIOLATION
+            );
+        }
+    }
 }

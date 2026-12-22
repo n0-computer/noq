@@ -70,7 +70,8 @@ impl RecvStream {
 
     /// Read data contiguously from the stream.
     ///
-    /// Yields the number of bytes read into `buf` on success, or `None` if the stream was finished.
+    /// Yields the number of bytes read into `buf` on success, or `None` if the stream was
+    /// finished and all data has already been read.
     ///
     /// This operation is cancel-safe.
     pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, ReadError> {
@@ -158,15 +159,15 @@ impl RecvStream {
 
     /// Reads the next segment of data as zero-copy [`Bytes`].
     ///
-    /// Yields `None` if the stream was finished. Otherwise, yields the next segment of data. The
-    /// chunk's offset will be immediately after the last data yielded by [`RecvStream::read`] or
-    /// [`RecvStream::read_chunk`]; use [`bytes_read()`](Self::bytes_read) to query that offset
-    /// explicitly.
+    /// Yields `None` if the stream was finished and all data has already been read.
+    /// Otherwise, yields the next segment of data. The chunk's offset will be immediately
+    /// after the last data yielded by [`Self::read`] or [`Self::read_chunk`]; use
+    /// [`Self::bytes_read`] to query that offset explicitly.
     ///
     /// For unordered reads, convert the stream into an unordered stream using
     /// [`Self::into_unordered`].
     ///
-    /// Slightly more efficient than [`RecvStream::read`] due to not copying. Chunk boundaries do
+    /// Slightly more efficient than [`Self::read`] due to not copying. Chunk boundaries do
     /// not correspond to peer writes, and hence cannot be used as framing.
     ///
     /// This operation is cancel-safe.
@@ -213,12 +214,12 @@ impl RecvStream {
 
     /// Reads the next segments of data.
     ///
-    /// Fills `bufs` with the segments of data beginning immediately after the last data yielded
-    /// by [`read`](Self::read), [`read_chunk`](Self::read_chunk), or
-    /// [`read_many_chunks`](Self::read_many_chunks), or `None` if the stream was finished.
+    /// Fills `bufs` with the segments of data beginning immediately after the last data
+    /// yielded by [`Self::read`], [`Self::read_chunk`], or [`Self::read_many_chunks`], or
+    /// `None` if the stream was finished and all data has already been read.
     ///
-    /// Slightly more efficient than [`read`](Self::read) due to not copying. Chunk boundaries do
-    /// not correspond to peer writes, and hence cannot be used as framing.
+    /// Slightly more efficient than [`read`](Self::read) due to not copying. Chunk
+    /// boundaries do not correspond to peer writes, and hence cannot be used as framing.
     ///
     /// This operation is cancel-safe.
     pub async fn read_many_chunks(
@@ -257,26 +258,23 @@ impl RecvStream {
         })
     }
 
-    /// Convenience method to read all remaining data into a buffer
+    /// Convenience method to read all remaining data into a buffer.
     ///
-    /// Fails with [`ReadToEndError::TooLong`] on reading more than `size_limit` bytes, discarding
-    /// all data read. Uses unordered reads to be more efficient than using `AsyncRead` would
-    /// allow. `size_limit` should be set to limit worst-case memory use.
+    /// Fails with [`ReadToEndError::TooLong`] on reading more than `size_limit` bytes,
+    /// discarding all data read. Uses unordered reads to be more efficient than using
+    /// `AsyncRead` would allow. `size_limit` should be set to limit worst-case memory use.
     ///
-    /// This operation is *not* cancel-safe. If cancelled after it has begun reading, further read
-    /// operations on the stream return [`ReadError::ClosedStream`].
+    /// Yields an empty `Vec` if the stream is finished and all data has already been read.
+    ///
+    /// This operation is *not* cancel-safe. If cancelled after it has begun reading,
+    /// further read operations on the stream return [`ReadError::ClosedStream`].
     ///
     /// [`ReadToEndError::TooLong`]: crate::ReadToEndError::TooLong
     pub async fn read_to_end(&mut self, size_limit: usize) -> Result<Vec<u8>, ReadToEndError> {
-        if !self.is_ordered()? {
-            return Err(ReadError::ClosedStream.into());
-        }
         ReadToEnd {
             stream: self,
-            size_limit,
-            read: Vec::new(),
-            start: u64::MAX,
-            end: 0,
+            buffer: ReadToEndBuffer::new(size_limit),
+            did_check_order: false,
         }
         .await
     }
@@ -292,7 +290,6 @@ impl RecvStream {
             return Ok(());
         }
         conn.inner.recv_stream(self.stream).stop(error_code)?;
-        self.all_data_read = true;
         // Clean up shared state that might be left over from a cancelled read
         // operation, so `drop` doesn't have to
         conn.blocked_readers.remove(&self.stream);
@@ -403,6 +400,7 @@ impl RecvStream {
                 let mut recv = conn.inner.recv_stream(self.stream);
                 let mut chunks = recv.read(ordered).map_err(|e| match e {
                     ReadableError::ClosedStream => ReadError::ClosedStream,
+                    // TODO(2.0): Make a ReadError::IllegalOrderedRead.
                     ReadableError::IllegalOrderedRead => ReadError::ClosedStream,
                 })?;
                 let status = read_fn(&mut chunks);
@@ -537,41 +535,76 @@ impl<T> From<(Option<T>, Option<proto::ReadError>)> for ReadStatus<T> {
 /// [`RecvStream::read_to_end()`]: crate::RecvStream::read_to_end
 struct ReadToEnd<'a> {
     stream: &'a mut RecvStream,
+    buffer: ReadToEndBuffer,
+    did_check_order: bool,
+}
+
+impl Future for ReadToEnd<'_> {
+    type Output = Result<Vec<u8>, ReadToEndError>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.did_check_order {
+            // RecvStream::read_to_end can only work if the stream was ordered before it was
+            // called. We only check this on the first poll as this poll itself reads
+            // unordered. However if all data is read before this call we need to have the
+            // generic read behaviour of returning no data for future reads, which is
+            // implemented in poll_read_generic. In that case stream.is_ordered() would
+            // return a ClosedStream error as proto would already have removed the stream
+            // state (proto::RecvStream only contains the stream ID, the stream state is
+            // stored in proto::Connection).
+            if !self.stream.all_data_read && !self.stream.is_ordered()? {
+                // ClosedStream here is not the best error, IllegalOrderedRead would be
+                // better. But we had to make this backwards compatible.
+                // TODO(2.0): Make this its own error variant.
+                return Poll::Ready(Err(ReadError::ClosedStream.into()));
+            }
+            self.did_check_order = true;
+        }
+        loop {
+            match ready!(self.stream.poll_read_chunk(cx, usize::MAX, false))? {
+                Some(chunk) => self.buffer.push(chunk)?,
+                None => return Poll::Ready(Ok(self.buffer.finish())),
+            }
+        }
+    }
+}
+
+struct ReadToEndBuffer {
     read: Vec<(Bytes, u64)>,
     start: u64,
     end: u64,
     size_limit: usize,
 }
 
-impl Future for ReadToEnd<'_> {
-    type Output = Result<Vec<u8>, ReadToEndError>;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        loop {
-            match ready!(self.stream.poll_read_chunk(cx, usize::MAX, false))? {
-                Some(chunk) => {
-                    self.start = self.start.min(chunk.offset);
-                    let end = chunk.bytes.len() as u64 + chunk.offset;
-                    if (end - self.start) > self.size_limit as u64 {
-                        return Poll::Ready(Err(ReadToEndError::TooLong));
-                    }
-                    self.end = self.end.max(end);
-                    self.read.push((chunk.bytes, chunk.offset));
-                }
-                None => {
-                    if self.end == 0 {
-                        // Never received anything
-                        return Poll::Ready(Ok(Vec::new()));
-                    }
-                    let start = self.start;
-                    let mut buffer = vec![0; (self.end - start) as usize];
-                    for (data, offset) in self.read.drain(..) {
-                        let offset = (offset - start) as usize;
-                        buffer[offset..offset + data.len()].copy_from_slice(&data);
-                    }
-                    return Poll::Ready(Ok(buffer));
-                }
-            }
+impl ReadToEndBuffer {
+    fn new(size_limit: usize) -> Self {
+        Self {
+            read: Vec::new(),
+            start: u64::MAX,
+            end: 0,
+            size_limit,
         }
+    }
+
+    fn push(&mut self, chunk: Chunk) -> Result<(), ReadToEndError> {
+        self.start = self.start.min(chunk.offset);
+        self.end = self.end.max(chunk.bytes.len() as u64 + chunk.offset);
+        if (self.end - self.start) > self.size_limit as u64 {
+            return Err(ReadToEndError::TooLong);
+        }
+        self.read.push((chunk.bytes, chunk.offset));
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        if self.end == 0 {
+            return Vec::new();
+        }
+        let mut buffer = vec![0; (self.end - self.start) as usize];
+        for (data, offset) in self.read.drain(..) {
+            let offset = (offset - self.start) as usize;
+            buffer[offset..offset + data.len()].copy_from_slice(&data);
+        }
+        buffer
     }
 }
 
@@ -798,5 +831,81 @@ impl Future for ReadChunks<'_> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         this.stream.poll_read_chunks(cx, this.bufs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_to_end_reordered_limit() {
+        let mut buffer = ReadToEndBuffer::new(4);
+        buffer
+            .push(Chunk {
+                offset: 4,
+                bytes: Bytes::from_static(b"efgh"),
+            })
+            .unwrap();
+        assert_eq!(
+            buffer.push(Chunk {
+                offset: 0,
+                bytes: Bytes::from_static(b"abcd")
+            }),
+            Err(ReadToEndError::TooLong)
+        );
+        assert_eq!(buffer.read.len(), 1);
+    }
+
+    #[test]
+    fn read_to_end_reordered_exact_limit_after_prefix() {
+        let mut buffer = ReadToEndBuffer::new(8);
+        // A previously consumed prefix must not count against the remaining-data limit.
+        buffer
+            .push(Chunk {
+                offset: 104,
+                bytes: Bytes::from_static(b"efgh"),
+            })
+            .unwrap();
+        buffer
+            .push(Chunk {
+                offset: 100,
+                bytes: Bytes::from_static(b"abcd"),
+            })
+            .unwrap();
+        assert_eq!(buffer.finish(), b"abcdefgh");
+    }
+
+    #[test]
+    fn read_to_end_gaps_and_empty() {
+        assert!(ReadToEndBuffer::new(0).finish().is_empty());
+        let mut buffer = ReadToEndBuffer::new(5);
+        buffer
+            .push(Chunk {
+                offset: 14,
+                bytes: Bytes::from_static(b"e"),
+            })
+            .unwrap();
+        buffer
+            .push(Chunk {
+                offset: 10,
+                bytes: Bytes::from_static(b"a"),
+            })
+            .unwrap();
+        assert_eq!(buffer.finish(), b"a\0\0\0e");
+        let mut buffer = ReadToEndBuffer::new(4);
+        buffer
+            .push(Chunk {
+                offset: 10,
+                bytes: Bytes::from_static(b"a"),
+            })
+            .unwrap();
+        assert_eq!(
+            buffer.push(Chunk {
+                offset: 14,
+                bytes: Bytes::from_static(b"e")
+            }),
+            Err(ReadToEndError::TooLong)
+        );
     }
 }

@@ -70,12 +70,17 @@ impl State {
     /// Panics if the state was already drained.
     ///
     /// Emits the appropriate `Draining` and `Drained` endpoint events into `events`.
+    ///
+    /// If the connection was previously closed with an error code, the new error code is
+    /// ignored.
     pub(super) fn move_to_drained(
         &mut self,
         error: Option<ConnectionError>,
         events: &mut impl Extend<EndpointEventInner>,
     ) {
-        let (error, is_local, was_draining) = if let Some(error) = error {
+        let (error, is_local, was_draining) = if !self.is_closed()
+            && let Some(error) = error
+        {
             (
                 Some(error),
                 false,
