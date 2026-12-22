@@ -429,7 +429,7 @@ impl DatagramInfo {
 pub(crate) enum Frame {
     /// A run of consecutive PADDING frames and its length in bytes
     #[display("PADDING")]
-    Padding(#[cfg_attr(test, strategy(1..=1500usize))] usize),
+    Padding(usize),
     #[display("PING")]
     Ping,
     Ack(Ack),
@@ -2558,6 +2558,18 @@ mod test {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn padding_run() {
+        let mut buf = vec![0; 3];
+        Ping.encode(&mut buf);
+        buf.extend([0; 2]);
+        let frames = frames(buf);
+        assert_eq!(frames.len(), 3);
+        assert_matches!(frames[0], Frame::Padding(3));
+        assert_matches!(frames[1], Frame::Ping);
+        assert_matches!(frames[2], Frame::Padding(2));
     }
 
     #[test]
