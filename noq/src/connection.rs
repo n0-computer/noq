@@ -70,15 +70,19 @@ impl Connecting {
             shared: Shared::default(),
         })));
 
+        let stable_id = conn.stable_id();
         let driver = ConnectionDriver(conn.clone());
-        runtime.spawn(Box::pin(
-            async {
-                if let Err(e) = driver.await {
-                    tracing::error!("I/O error: {e}");
+        runtime.spawn_task(
+            crate::runtime::TaskKind::Connection { stable_id },
+            Box::pin(
+                async {
+                    if let Err(e) = driver.await {
+                        tracing::error!("I/O error: {e}");
+                    }
                 }
-            }
-            .instrument(Span::current()),
-        ));
+                .instrument(Span::current()),
+            ),
+        );
 
         Self {
             conn: Some(conn),

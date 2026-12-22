@@ -174,14 +174,17 @@ impl Endpoint {
             runtime.clone(),
         );
         let driver = EndpointDriver(rc.clone());
-        runtime.spawn(Box::pin(
-            async {
-                if let Err(e) = driver.await {
-                    tracing::error!("I/O error: {}", e);
+        runtime.spawn_task(
+            crate::runtime::TaskKind::Global {},
+            Box::pin(
+                async {
+                    if let Err(e) = driver.await {
+                        tracing::error!("I/O error: {}", e);
+                    }
                 }
-            }
-            .instrument(Span::current()),
-        ));
+                .instrument(Span::current()),
+            ),
+        );
         Ok(Self { inner: rc, runtime })
     }
 
