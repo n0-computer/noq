@@ -1654,9 +1654,7 @@ mod tests {
         assert_eq!(high.write(&[0; 200]).unwrap(), 200);
         assert_eq!(server.pending.len(), 2);
 
-        // Requeue the high priority stream to lowest priority. The initial send
-        // still uses high priority since it's queued that way. After that it will
-        // switch to low priority
+        // Requeue the high priority stream to lowest priority.
         let mut high = SendStream {
             id: id_high,
             state: &mut server,
@@ -1665,21 +1663,101 @@ mod tests {
         };
         high.set_priority(-1).unwrap();
 
-        let meta = server.write_frames_for_test(40);
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].id, id_high);
-
         // After requeuing we should end up with 2 priorities - not 3
         assert_eq!(server.pending.len(), 2);
 
-        // Send the remaining data. The initial mid priority one should go first now
-        let meta = server.write_frames_for_test(1000 - 40);
+        // Send the remaining data.
+        let meta = server.write_frames_for_test(1000);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
 
         assert!(!server.can_send_any_stream_data());
         assert_eq!(server.pending.len(), 0);
+    }
+
+    #[test]
+    fn set_priority_moves_queued_stream() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 2u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let id_a = streams.open(Dir::Bi).unwrap();
+        let id_b = streams.open(Dir::Bi).unwrap();
+        for id in [id_a, id_b] {
+            SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(&[0; 100])
+            .unwrap();
+        }
+
+        SendStream {
+            id: id_b,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_priority(10)
+        .unwrap();
+        assert_eq!(server.pending.len(), 2);
+
+        let meta = server.write_frames_for_test(40);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id_b);
+    }
+
+    #[test]
+    fn set_incremental_moves_queued_stream() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_bidi: 2u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let mut streams = Streams {
+            state: &mut server,
+            conn_state: &state,
+        };
+        let id_a = streams.open(Dir::Bi).unwrap();
+        let id_b = streams.open(Dir::Bi).unwrap();
+        for id in [id_a, id_b] {
+            SendStream {
+                id,
+                state: &mut server,
+                pending: &mut pending,
+                conn_state: &state,
+            }
+            .write(&[0; 100])
+            .unwrap();
+        }
+
+        SendStream {
+            id: id_b,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+        }
+        .set_incremental(false)
+        .unwrap();
+        assert_eq!(server.pending.len(), 2);
+
+        let meta = server.write_frames_for_test(40);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].id, id_b);
     }
 
     #[test]

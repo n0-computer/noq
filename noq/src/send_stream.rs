@@ -220,13 +220,11 @@ impl SendStream {
         Ok(())
     }
 
-    /// Set the priority of the send stream
+    /// Sets the priority of the send stream.
     ///
     /// Every send stream has an initial priority of 0. Locally buffered data from streams with
-    /// higher priority will be transmitted before data from streams with lower priority. Changing
-    /// the priority of a stream with pending data may only take effect after that data has been
-    /// transmitted. Using many different priority levels per connection may have a negative
-    /// impact on performance.
+    /// higher priority will be transmitted before data from streams with lower priority. Using
+    /// many different priority levels per connection may have a negative impact on performance.
     pub fn set_priority(&self, priority: i32) -> Result<(), ClosedStream> {
         let mut conn = self.conn.lock_without_waking("SendStream::set_priority");
         conn.inner.send_stream(self.stream).set_priority(priority)?;
@@ -245,8 +243,7 @@ impl SendStream {
     /// while non-incremental streams are scheduled without interleaving. Non-incremental streams
     /// are sent before incremental ones when the priority is tied. Among non-incremental streams,
     /// lower stream IDs are favored. The default incremental value (`true`) can be changed with
-    /// [`TransportConfig::send_fairness`]. Changing the incrementality of a stream with pending
-    /// data may only take effect after that data has been transmitted.
+    /// [`TransportConfig::send_fairness`].
     ///
     /// [RFC 9218 §4.2]: https://www.rfc-editor.org/rfc/rfc9218.html#section-4.2
     /// [`TransportConfig::send_fairness`]: crate::TransportConfig::send_fairness
