@@ -4613,7 +4613,7 @@ impl Connection {
                     };
                     qlog.frame(&frame);
 
-                    if let Frame::Padding = frame {
+                    if let Frame::Padding(_) = frame {
                         continue;
                     };
 
@@ -4917,7 +4917,7 @@ impl Connection {
             let frame = result?;
             qlog.frame(&frame);
             let span = match frame {
-                Frame::Padding => continue,
+                Frame::Padding(_) => continue,
                 _ => Some(trace_span!("frame", ty = %frame.ty(), path = tracing::field::Empty)),
             };
 
@@ -4934,7 +4934,7 @@ impl Connection {
             }
 
             match frame {
-                Frame::Padding | Frame::Ping => {}
+                Frame::Padding(_) | Frame::Ping => {}
                 Frame::Crypto(frame) => {
                     self.read_crypto(packet.header.space().into(), &frame, payload_len)?;
                 }
@@ -4997,7 +4997,7 @@ impl Connection {
             let frame = result?;
             qlog.frame(&frame);
             let span = match frame {
-                Frame::Padding => continue,
+                Frame::Padding(_) => continue,
                 _ => trace_span!("frame", ty = %frame.ty(), path = tracing::field::Empty),
             };
 
@@ -5043,7 +5043,7 @@ impl Connection {
 
             // Check whether this could be a probing packet
             match frame {
-                Frame::Padding
+                Frame::Padding(_)
                 | Frame::PathChallenge(_)
                 | Frame::PathResponse(_)
                 | Frame::NewConnectionId(_)
@@ -5074,7 +5074,7 @@ impl Connection {
                     span.record("path", tracing::field::display(&ack.path_id));
                     self.on_path_ack_received(now, SpaceId::Data, ack)?;
                 }
-                Frame::Padding | Frame::Ping => {}
+                Frame::Padding(_) | Frame::Ping => {}
                 Frame::Close(reason) => {
                     close = Some(reason);
                 }

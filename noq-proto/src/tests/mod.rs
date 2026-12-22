@@ -1348,7 +1348,7 @@ fn alpn_mismatch_with_two_packet_hello_sends_unpadded_close() {
         })
         .find(|frames| frames.iter().any(|f| matches!(f, Frame::Close(_))))
         .unwrap();
-    assert!(!close.iter().any(|f| matches!(f, Frame::Padding)));
+    assert!(!close.iter().any(|f| matches!(f, Frame::Padding(_))));
     assert_matches!(
         pair.client_conn_mut(client_ch).poll(),
         Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
