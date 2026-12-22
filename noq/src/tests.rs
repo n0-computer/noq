@@ -22,7 +22,8 @@ use std::{
 };
 
 use crate::runtime::{AsyncTimer, AsyncUdpSocket, TokioRuntime};
-use crate::{Duration, Instant};
+use crate::{ClosedStream, Duration, Instant, ReadError, ReadToEndError};
+use assert_matches::assert_matches;
 use bytes::Bytes;
 use proto::{
     ConnectionError, FourTuple, PathId, PathStatus, RandomConnectionIdGenerator, StreamAffinity,
@@ -2254,4 +2255,129 @@ impl crate::runtime::Runtime for PanicPropagatingRuntime {
     fn now(&self) -> Instant {
         TokioRuntime.now()
     }
+}
+
+#[tokio::test]
+async fn reads_after_finished_stream() -> TestResult {
+    let _logging = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint("server");
+    let server_addr = server.local_addr().unwrap();
+    let client = factory.endpoint("client");
+
+    let server_task = async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let mut buf = [0u8; 64];
+        let mut bufs = [Bytes::new(), Bytes::new()];
+
+        for i in 0..4 {
+            let mut stream = conn.accept_uni().await.unwrap();
+
+            // Use each method to consume the stream.
+            match i {
+                0 => while stream.read(&mut buf).await.unwrap().is_some() {},
+                1 => while stream.read_chunk(usize::MAX).await.unwrap().is_some() {},
+                2 => while stream.read_many_chunks(&mut bufs).await.unwrap().is_some() {},
+                3 => {
+                    stream.read_to_end(usize::MAX).await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert_eq!(stream.read(&mut buf).await, Ok(None));
+            assert_eq!(stream.read_chunk(usize::MAX).await, Ok(None));
+            assert_eq!(stream.read_many_chunks(&mut bufs).await, Ok(None));
+            assert_eq!(stream.read_to_end(usize::MAX).await, Ok(Vec::new()));
+            assert_eq!(stream.received_reset().await, Ok(None));
+        }
+
+        conn.close(0u8.into(), b"done");
+    }
+    .instrument(info_span!("server"));
+
+    let client_task = async move {
+        let conn = client
+            .connect(server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            let mut send = conn.open_uni().await.unwrap();
+            send.write_all(b"hello").await.unwrap();
+            send.finish().unwrap();
+        }
+        conn.closed().await;
+    }
+    .instrument(info_span!("client"));
+
+    tokio::join!(server_task, client_task);
+    Ok(())
+}
+
+#[tokio::test]
+async fn reads_after_stop() -> TestResult {
+    let _logging = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint("server");
+    let server_addr = server.local_addr().unwrap();
+    let client = factory.endpoint("client");
+
+    let server_task = async move {
+        let conn = server.accept().await.unwrap().await.unwrap();
+
+        // The first stream we read all data before calling .stop().
+        let mut stream = conn.accept_uni().await.unwrap();
+        stream.read_to_end(usize::MAX).await.unwrap();
+        let ret = stream.stop(0u8.into());
+        assert_matches!(ret, Err(ClosedStream { .. }));
+
+        let mut buf = [0u8; 64];
+        let mut bufs = [Bytes::new(), Bytes::new()];
+        assert_eq!(stream.read(&mut buf).await, Ok(None));
+        assert_eq!(stream.read_chunk(usize::MAX).await, Ok(None));
+        assert_eq!(stream.read_many_chunks(&mut bufs).await, Ok(None));
+        assert_eq!(stream.read_to_end(usize::MAX).await, Ok(Vec::new()));
+
+        // The second stream we .stop() before reading all data.
+        let mut stream = conn.accept_uni().await.unwrap();
+        let ret = stream.stop(0u8.into());
+        assert_matches!(ret, Ok(()));
+
+        let mut buf = [0u8; 64];
+        let mut bufs = [Bytes::new(), Bytes::new()];
+        assert_matches!(stream.read(&mut buf).await, Err(ReadError::ClosedStream));
+        assert_matches!(
+            stream.read_chunk(usize::MAX).await,
+            Err(ReadError::ClosedStream)
+        );
+        assert_matches!(
+            stream.read_many_chunks(&mut bufs).await,
+            Err(ReadError::ClosedStream)
+        );
+        assert_matches!(
+            stream.read_to_end(usize::MAX).await,
+            Err(ReadToEndError::Read(ReadError::ClosedStream))
+        );
+
+        conn.close(0u8.into(), b"done");
+    }
+    .instrument(info_span!("server"));
+
+    let client_task = async move {
+        let conn = client
+            .connect(server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let mut send = conn.open_uni().await.unwrap();
+            send.write_all(b"hello").await.unwrap();
+            send.finish().unwrap();
+        }
+        conn.closed().await;
+    }
+    .instrument(info_span!("client"));
+
+    tokio::join!(server_task, client_task);
+    Ok(())
 }
