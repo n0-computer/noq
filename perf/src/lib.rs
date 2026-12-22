@@ -19,6 +19,7 @@ pub mod stats;
 pub mod noprotection;
 
 pub mod client;
+pub mod runtime;
 pub mod server;
 
 // Common options between client and server binary

@@ -2,10 +2,13 @@ use clap::{Parser, Subcommand};
 use tracing::error;
 use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use perf::{client, server};
+use perf::{
+    client,
+    runtime::{RuntimeMode, build_runtimes},
+    server,
+};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+fn main() {
     let opt = Cli::parse();
 
     let registry = tracing_subscriber::registry();
@@ -21,10 +24,20 @@ async fn main() {
         )
         .init();
 
-    let r = match opt.command {
-        Commands::Server(opt) => server::run(opt).await,
-        Commands::Client(opt) => client::run(opt).await,
+    let (app_rt, noq_rt) = match build_runtimes(opt.runtime, &opt.cores) {
+        Ok(runtimes) => runtimes,
+        Err(e) => {
+            error!("{:#}", e);
+            return;
+        }
     };
+
+    let r = app_rt.block_on(async move {
+        match opt.command {
+            Commands::Server(opt) => server::run(opt, noq_rt).await,
+            Commands::Client(opt) => client::run(opt, noq_rt).await,
+        }
+    });
     if let Err(e) = r {
         error!("{:#}", e);
     }
@@ -33,6 +46,13 @@ async fn main() {
 #[derive(Parser)]
 #[clap(long_about = None)]
 struct Cli {
+    /// Runtime scheduling mode
+    #[clap(long, value_enum, default_value = "st", global = true)]
+    runtime: RuntimeMode,
+    /// CPU cores for `--runtime pinned`, comma-separated (endpoint driver on the first,
+    /// connection drivers spread across the rest)
+    #[clap(long, value_delimiter = ',', default_value = "0,1", global = true)]
+    cores: Vec<usize>,
     #[command(subcommand)]
     command: Commands,
 }

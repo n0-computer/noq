@@ -3,7 +3,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
-use noq::{TokioRuntime, crypto::rustls::QuicServerConfig};
+use noq::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
 use tracing::{debug, error, info};
 
@@ -26,7 +26,7 @@ pub struct Opt {
     common: CommonOpt,
 }
 
-pub async fn run(opt: Opt) -> Result<()> {
+pub async fn run(opt: Opt, runtime: Arc<dyn noq::Runtime>) -> Result<()> {
     let (key, cert) = match (&opt.key, &opt.cert) {
         (Some(key), Some(cert)) => (
             PrivateKeyDer::from_pem_file(key).context("reading private key")?,
@@ -79,7 +79,7 @@ pub async fn run(opt: Opt) -> Result<()> {
     let mut endpoint_cfg = noq::EndpointConfig::default();
     endpoint_cfg.max_udp_payload_size(opt.common.max_udp_payload_size)?;
 
-    let endpoint = noq::Endpoint::new(endpoint_cfg, Some(config), socket, Arc::new(TokioRuntime))
+    let endpoint = noq::Endpoint::new(endpoint_cfg, Some(config), socket, runtime)
         .context("creating endpoint")?;
 
     info!("listening on {}", endpoint.local_addr().unwrap());

@@ -2157,6 +2157,7 @@ dependencies = [
  "clap",
  "console-subscriber",
  "hdrhistogram",
+ "libc",
  "noq",
  "noq-proto",
  "rcgen",
