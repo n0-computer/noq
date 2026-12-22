@@ -1,0 +1,7 @@
+name: fuchsia
+base: ubuntu-24.04
+architecture: amd64
+build:
+  script_file: ./fuchsia.sh
+variables:
+  FUCHSIA_SDK_VERSION: "34.20261204.5.1"

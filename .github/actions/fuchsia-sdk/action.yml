@@ -1,0 +1,26 @@
+name: Set up the Fuchsia SDK
+description: Uses /opt/fuchsia from the fuchsia machine image, or installs the pinned SDK when it differs.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        version=$(sed -n 's/^ *FUCHSIA_SDK_VERSION: *"\(.*\)"$/\1/p' .blacksmith/images/fuchsia.yml)
+        prefix=/opt/fuchsia
+        if [[ "$(cat "$prefix/version" 2>/dev/null)" != "$version" ]]; then
+          prefix=$RUNNER_TEMP/fuchsia
+          FUCHSIA_SDK_VERSION=$version FUCHSIA_PREFIX=$prefix .blacksmith/images/fuchsia.sh
+        fi
+        {
+          echo "FUCHSIA_SDK=$prefix/sdk"
+          echo "FUCHSIA_PRODUCT=$prefix/product"
+          echo "RUSTFLAGS=${RUSTFLAGS:-} -Lnative=$prefix/sdk/arch/x64/sysroot/lib -Lnative=$prefix/sdk/arch/x64/lib"
+        } >>"$GITHUB_ENV"
+
+    - name: Enable KVM group perms
+      shell: bash
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
