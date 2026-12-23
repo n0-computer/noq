@@ -15,7 +15,7 @@ env:
   RUST_BACKTRACE: 1
   SCCACHE_CACHE_SIZE: "10G"
   IROH_FORCE_STAGING_RELAYS: "1"
-  NEXTEST_VERSION: "0.9.80"
+  NEXTEST_VERSION: "0.9.143"
 
 # Default to read-only; jobs that need more grant it explicitly.
 permissions:
