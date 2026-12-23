@@ -18,6 +18,34 @@ use bytes::Bytes;
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
+/// Checks Retry tag interoperability against the test vector in RFC 9001 Appendix A.4.
+#[test]
+fn retry_integrity_rfc9001() {
+    use crate::{ConnectionId, transport_parameters::TransportParameters};
+    use hex_literal::hex;
+
+    let original_dst_cid = ConnectionId::new(&hex!("8394c8f03e515708"));
+    let header = hex!("ff000000010008f067a5502a4262b5");
+    let token = b"token";
+    let tag = hex!("04a265ba2eff4d829058fb3f0f2496ba");
+    let packet = [header.as_slice(), token].concat();
+    assert_eq!(
+        server_config()
+            .crypto
+            .retry_tag(1, original_dst_cid, &packet),
+        tag
+    );
+
+    let client = client_config()
+        .crypto
+        .start_session(1, "localhost", &TransportParameters::default())
+        .unwrap();
+    let mut payload = [token.as_slice(), &tag].concat();
+    assert!(client.is_valid_retry(original_dst_cid, &header, &payload));
+    payload[token.len()] ^= 1;
+    assert!(!client.is_valid_retry(original_dst_cid, &header, &payload));
+}
+
 #[test]
 fn stateless_retry() {
     let _guard = subscribe();

@@ -1,0 +1,57 @@
+name: Machine images
+
+on:
+  pull_request:
+    paths:
+      - ".blacksmith/images/**"
+      - ".github/actions/fuchsia-sdk/**"
+      - ".github/workflows/machine-images.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".blacksmith/images/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.event_name != 'pull_request' && github.repository == 'n0-computer/noq'
+    timeout-minutes: 60
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          curl -fsSL https://get.blacksmith.sh | sh
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - env:
+          BLACKSMITH_API_TOKEN: ${{ secrets.BLACKSMITH_API_TOKEN }}
+        working-directory: .blacksmith/images
+        run: |
+          echo "$BLACKSMITH_API_TOKEN" | blacksmith auth login --api-token -
+          run=$(blacksmith image run fuchsia.yml --format json | jq -r .id)
+          blacksmith image publish "$run"
+
+  fuchsia-emulator:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result != 'failure' && github.repository == 'n0-computer/noq' }}
+    timeout-minutes: 15
+    runs-on: blacksmith-4vcpu-bmi-fuchsia
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: "$/.github/actions/fuchsia-sdk"
+      - name: Boot the emulator with KVM
+        run: |
+          export HOME="$RUNNER_TEMP/fx" FFX_ISOLATE_DIR="$RUNNER_TEMP/fx/isolate"
+          mkdir -p "$FFX_ISOLATE_DIR"
+          ffx() { "$FUCHSIA_SDK/tools/x64/ffx" "$@"; }
+          ffx config analytics disable >/dev/null
+          trap 'ffx emu stop --all || true' EXIT
+          ffx emu start "$FUCHSIA_PRODUCT" --headless --net user --accel hyper
+          ffx target show

@@ -100,6 +100,8 @@ impl Send {
         use SendState::*;
         if let DataSent { .. } | Ready = self.state {
             self.state = ResetSent;
+            self.pending.clear();
+            self.fin_pending = false;
         }
     }
 
