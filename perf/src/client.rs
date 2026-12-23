@@ -15,6 +15,8 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::{sync::Semaphore, task::JoinSet};
 use tracing::{debug, error, info};
 
+#[cfg(feature = "json-output")]
+use crate::stats::ConnectionSummary;
 use crate::{
     CommonOpt, PERF_CIPHER_SUITES,
     noprotection::NoProtectionClientConfig,
@@ -214,6 +216,9 @@ pub async fn run(opt: Opt) -> Result<()> {
     };
 
     let mut stats = Stats::default();
+    // Read at each interval, because a closed connection has no path stats.
+    #[cfg(feature = "json-output")]
+    let mut summaries = Vec::new();
 
     let stats_fut = async {
         let interval_duration = Duration::from_secs(opt.interval);
@@ -228,6 +233,10 @@ pub async fn run(opt: Opt) -> Result<()> {
             tokio::time::sleep(interval_duration).await;
             {
                 stats.on_interval(start, &stream_stats);
+                #[cfg(feature = "json-output")]
+                {
+                    summaries = connections.iter().map(summarize).collect();
+                }
 
                 if allow_table_output {
                     stats.print();
@@ -268,10 +277,22 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     #[cfg(feature = "json-output")]
     if let Some(path) = opt.json {
-        stats.print_json(path.as_path())?;
+        stats.print_json(path.as_path(), &summaries)?;
     }
 
     Ok(())
+}
+
+/// Returns the state of the connection's first path.
+#[cfg(feature = "json-output")]
+fn summarize(connection: &noq::Connection) -> ConnectionSummary {
+    let path = connection.path_stats(noq::PathId::ZERO).unwrap_or_default();
+    ConnectionSummary {
+        rtt_ms: path.rtt.as_secs_f64() * 1e3,
+        sent_packets: path.sent_packets,
+        lost_packets: path.lost_packets,
+        congestion_events: path.congestion_events,
+    }
 }
 
 async fn drain_stream(

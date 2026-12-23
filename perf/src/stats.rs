@@ -127,15 +127,28 @@ impl Stats {
     }
 
     #[cfg(feature = "json-output")]
-    pub fn print_json(&self, path: &Path) -> io::Result<()> {
+    pub fn print_json(&self, path: &Path, connections: &[ConnectionSummary]) -> io::Result<()> {
         if path == Path::new("-") {
-            json::print(self, io::stdout());
+            json::print(self, connections, io::stdout().lock())
         } else {
             let file = File::create(path)?;
-            json::print(self, file)
+            json::print(self, connections, file)
         }
-        Ok(())
     }
+}
+
+/// What one connection ended with, as the JSON report has it
+#[cfg(feature = "json-output")]
+#[derive(serde::Serialize)]
+pub struct ConnectionSummary {
+    /// The smoothed round-trip time in milliseconds
+    pub rtt_ms: f64,
+    /// QUIC packets the connection sent
+    pub sent_packets: u64,
+    /// QUIC packets the connection declared lost
+    pub lost_packets: u64,
+    /// Times the congestion controller reacted to loss or delay
+    pub congestion_events: u64,
 }
 
 /// Statistics for the currently open streams
@@ -269,13 +282,17 @@ fn throughput_bytes_per_second(duration_in_micros: u64, size: u64) -> f64 {
 #[cfg(feature = "json-output")]
 mod json {
     use crate::stats;
-    use crate::stats::{Stats, StreamIntervalStats};
+    use crate::stats::{ConnectionSummary, Stats, StreamIntervalStats};
     use noq::StreamId;
     use serde::{self, Serialize, Serializer, ser::SerializeStruct};
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    pub(crate) fn print<W: Write>(stats: &Stats, out: W) {
+    pub(crate) fn print<W: Write>(
+        stats: &Stats,
+        connections: &[ConnectionSummary],
+        mut out: W,
+    ) -> std::io::Result<()> {
         let report = Report {
             start: Start {
                 timestamp: stats.start,
@@ -285,16 +302,18 @@ mod json {
                 .iter()
                 .map(Interval::from_stats_interval)
                 .collect(),
+            connections,
         };
 
-        serde_json::to_writer(out, &report).unwrap();
+        serde_json::to_writer(&mut out, &report)?;
+        out.write_all(b"\n")
     }
 
     #[derive(Serialize)]
     struct Report<'a> {
         start: Start,
         intervals: &'a Vec<Interval>,
-        // TODO: add end stats
+        connections: &'a [ConnectionSummary],
     }
 
     #[derive(Serialize)]
