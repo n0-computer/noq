@@ -44,7 +44,8 @@ pub struct Opt {
     /// Load both directions at once on every connection
     ///
     /// Runs the bidirectional requests twice in parallel: once uploading `--upload-size` without
-    /// a download, and once downloading `--download-size` without an upload.
+    /// a download, and once downloading `--download-size` without an upload. `--uni-requests` is
+    /// ignored, and `--bi-requests` counts the requests per direction.
     #[clap(long)]
     bidi: bool,
     /// Number of bytes to request
