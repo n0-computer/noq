@@ -232,7 +232,10 @@ pub async fn run(opt: Opt) -> Result<()> {
                 if allow_table_output {
                     stats.print();
                     if opt.common.conn_stats {
-                        for connection in &connections {
+                        for (i, connection) in connections.iter().enumerate() {
+                            if connections.len() > 1 {
+                                println!("Connection {}:", i + 1);
+                            }
                             println!("{:?}\n", connection.stats());
                         }
                     }
