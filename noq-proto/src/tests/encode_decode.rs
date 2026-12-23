@@ -23,7 +23,7 @@ impl PartialEq for Frame {
 
 fn encode_frame<B: BufMut>(frame: &Frame, buf: &mut B) {
     match frame {
-        Frame::Padding => buf.put_u8(0),
+        Frame::Padding(count) => buf.put_bytes(0, *count),
         Frame::Ping => Ping.encode(buf),
         Frame::Ack(a) => Ack::encoder(a.delay, &a.ranges, a.ecn.as_ref()).encode(buf),
         Frame::PathAck(pa) => {

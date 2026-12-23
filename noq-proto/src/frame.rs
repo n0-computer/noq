@@ -427,8 +427,9 @@ impl DatagramInfo {
 #[derive(Debug, derive_more::Display)]
 #[cfg_attr(test, derive(Arbitrary))]
 pub(crate) enum Frame {
+    /// A run of consecutive PADDING frames and its length in bytes
     #[display("PADDING")]
-    Padding,
+    Padding(usize),
     #[display("PING")]
     Ping,
     Ack(Ack),
@@ -471,7 +472,7 @@ impl Frame {
     pub(crate) fn ty(&self) -> FrameType {
         use Frame::*;
         match &self {
-            Padding => FrameType::Padding,
+            Padding(_) => FrameType::Padding,
             ResetStream(_) => FrameType::ResetStream,
             Close(self::Close::Connection(_)) => FrameType::ConnectionClose,
             Close(self::Close::Application(_)) => FrameType::ConnectionClose,
@@ -522,7 +523,7 @@ impl Frame {
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(
             *self,
-            Self::Ack(_) | Self::PathAck(_) | Self::Padding | Self::Close(_)
+            Self::Ack(_) | Self::PathAck(_) | Self::Padding(_) | Self::Close(_)
         )
     }
 
@@ -1535,7 +1536,16 @@ impl Iter {
             MaybeFrame::Known(frame_type) => frame_type,
         };
         Ok(match ty {
-            FrameType::Padding => Frame::Padding,
+            FrameType::Padding => {
+                // Consume the whole run instead of decoding one frame per byte
+                let run = self
+                    .bytes
+                    .iter()
+                    .position(|&b| b != 0)
+                    .unwrap_or(self.bytes.len());
+                self.bytes.advance(run);
+                Frame::Padding(1 + run)
+            }
             FrameType::ResetStream => Frame::ResetStream(ResetStream {
                 id: self.bytes.get()?,
                 error_code: self.bytes.get()?,
@@ -2548,6 +2558,18 @@ mod test {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn padding_run() {
+        let mut buf = vec![0; 3];
+        Ping.encode(&mut buf);
+        buf.extend([0; 2]);
+        let frames = frames(buf);
+        assert_eq!(frames.len(), 3);
+        assert_matches!(frames[0], Frame::Padding(3));
+        assert_matches!(frames[1], Frame::Ping);
+        assert_matches!(frames[2], Frame::Padding(2));
     }
 
     #[test]
