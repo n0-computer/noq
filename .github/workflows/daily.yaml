@@ -102,7 +102,7 @@ jobs:
         with:
           release: "11.4-gcc"
           usesh: true
-          mem: 4096
+          mem: 8192
           copyback: false
           prepare: |
             source <(curl -s https://raw.githubusercontent.com/psumbera/solaris-rust/refs/heads/main/sh.rust-web-install)
@@ -114,6 +114,8 @@ jobs:
             export PATH=$HOME/.rust_solaris/bin:$PATH
             # Workaround for https://github.com/quinn-rs/quinn/issues/2218
             export CARGO_HTTP_MULTIPLEXING=false
+            # Full debuginfo makes linking the test binaries memory hungry.
+            export CARGO_PROFILE_DEV_DEBUG=line-tables-only
             cargo build --locked --all-targets
 
   test-illumos:
