@@ -132,16 +132,47 @@ pub async fn run(opt: Opt) -> Result<()> {
 
     let opt = Arc::new(opt);
 
-    while let Some(handshake) = endpoint.accept().await {
-        let opt = opt.clone();
-        tokio::spawn(async move {
-            if let Err(e) = handle(handshake, opt).await {
-                error!("connection lost: {:#}", e);
-            }
-        });
+    let accept = async {
+        while let Some(handshake) = endpoint.accept().await {
+            let opt = opt.clone();
+            tokio::spawn(async move {
+                if let Err(e) = handle(handshake, opt).await {
+                    error!("connection lost: {:#}", e);
+                }
+            });
+        }
+    };
+    tokio::select! {
+        _ = accept => {}
+        _ = stop_signal() => {
+            info!("shutting down");
+            endpoint.close(0u32.into(), b"shutdown");
+            // A peer that is gone must not hold the exit back.
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.wait_idle()).await;
+        }
     }
 
     Ok(())
+}
+
+/// Resolves on SIGTERM or ctrl-c.
+#[cfg(unix)]
+async fn stop_signal() {
+    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+/// Resolves on ctrl-c.
+#[cfg(not(unix))]
+async fn stop_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Stream payload the server sent, for `--stats-interval`
