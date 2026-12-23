@@ -24,7 +24,7 @@ env:
   RUSTDOCFLAGS: -Dwarnings
   SCCACHE_CACHE_SIZE: "10G"
   CRATES_LIST: "noq,noq-proto,noq-udp"
-  NEXTEST_VERSION: "0.9.80"
+  NEXTEST_VERSION: "0.9.143"
 
 # Default to read-only; jobs that need more grant it explicitly.
 permissions:
@@ -165,6 +165,43 @@ jobs:
       - name: run proptests (1 minute minimum)
         if: ${{ ! inputs.flaky }}
         run: cargo make proptests-light
+
+  test-fuchsia:
+    # noq-udp's tests on a Fuchsia emulator (x64, KVM): nextest runs each test
+    # as a test component, through fuchsia-test-runner.sh
+    timeout-minutes: 45
+    name: test noq-udp on fuchsia
+    runs-on: blacksmith-4vcpu-bmi-fuchsia
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.git-ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1
+        with:
+          toolchain: ${{ inputs.rust-version }}
+          targets: x86_64-unknown-fuchsia
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b20dedce73af6905cdc30d6611090c9b67557c8d # v2.85.12
+        with:
+          tool: nextest@${{ env.NEXTEST_VERSION }}
+
+      # Sets FUCHSIA_SDK, FUCHSIA_PRODUCT and RUSTFLAGS, and enables KVM.
+      - uses: "$/.github/actions/fuchsia-sdk"
+
+      # Cross-build the tests. Nextest also executes binaries to list
+      # tests, so use cargo test directly for the build.
+      - name: Build noq-udp's tests for Fuchsia
+        run: cargo test --locked -p noq-udp --target x86_64-unknown-fuchsia --no-run
+
+      - name: Run noq-udp's tests on the Fuchsia emulator
+        env:
+          FUCHSIA_WORK: ${{ runner.temp }}/fx
+        run: |
+          .github/workflows/fuchsia-with-emulator.sh \
+            cargo nextest run --locked -p noq-udp --target x86_64-unknown-fuchsia --profile ci --no-fail-fast
 
   build_and_test_windows:
     timeout-minutes: 30
