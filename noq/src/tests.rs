@@ -541,8 +541,7 @@ fn echo_dualstack() {
 }
 
 #[test]
-#[ignore]
-#[cfg_attr(target_os = "solaris", ignore = "Hangs in poll() on Solaris")]
+#[ignore] // On Solaris this used to hang in poll()
 fn stress_receive_window() {
     run_echo(EchoArgs {
         client_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -555,8 +554,7 @@ fn stress_receive_window() {
 }
 
 #[test]
-#[ignore]
-#[cfg_attr(target_os = "solaris", ignore = "Hangs in poll() on Solaris")]
+#[ignore] // On Solaris this used to hang in poll()
 fn stress_stream_receive_window() {
     // Note that there is no point in running this with too many streams,
     // since the window is only active within a stream.
@@ -571,8 +569,7 @@ fn stress_stream_receive_window() {
 }
 
 #[test]
-#[ignore]
-#[cfg_attr(target_os = "solaris", ignore = "Hangs in poll() on Solaris")]
+#[ignore] // On Solaris this used to hang in poll()
 fn stress_both_windows() {
     run_echo(EchoArgs {
         client_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
