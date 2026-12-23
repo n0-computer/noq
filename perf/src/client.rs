@@ -108,6 +108,15 @@ pub async fn run(opt: Opt) -> Result<()> {
         SocketAddr::new(unspec, 0)
     });
 
+    // Every connection binds its own socket, so a fixed port can only serve one.
+    if opt.connections.get() > 1 && bind_addr.port() != 0 {
+        anyhow::bail!(
+            "--connections {} needs a free port per connection, but --local-addr {} fixes the port. Use port 0",
+            opt.connections,
+            bind_addr
+        );
+    }
+
     info!("local addr {:?}", bind_addr);
 
     let mut endpoint_cfg = noq::EndpointConfig::default();
