@@ -22,6 +22,16 @@ pub trait Runtime: Send + Sync + Debug + 'static {
     /// Drive `future` to completion in the background
     #[track_caller]
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>);
+    /// Drive `future`, a task of the given kind, to completion in the background
+    ///
+    /// noq spawns all of its tasks through this method. A runtime can use `kind` to decide where
+    /// the task runs, for example to place global tasks and per-connection tasks on different
+    /// threads. The default ignores `kind` and calls [`Runtime::spawn`].
+    #[track_caller]
+    fn spawn_task(&self, kind: TaskKind, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let _ = kind;
+        self.spawn(future)
+    }
     /// Convert `t` into the socket type used by this runtime
     #[cfg(not(wasm_browser))]
     fn wrap_udp_socket(&self, t: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>>;
@@ -31,6 +41,23 @@ pub trait Runtime: Send + Sync + Debug + 'static {
     fn now(&self) -> Instant {
         Instant::now()
     }
+}
+
+/// Classification of a task spawned by noq, passed to [`Runtime::spawn_task`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TaskKind {
+    /// A task associated with a specific connection
+    #[non_exhaustive]
+    Connection {
+        /// Stable identifier for the connection, matching [`Connection::stable_id`]
+        ///
+        /// [`Connection::stable_id`]: crate::Connection::stable_id
+        stable_id: usize,
+    },
+    /// A task not associated with a specific connection
+    #[non_exhaustive]
+    Global {},
 }
 
 /// Abstract implementation of an async timer for runtime independence

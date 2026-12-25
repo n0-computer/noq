@@ -37,9 +37,12 @@ rustls = { workspace = true }
 serde = { workspace = true, optional = true  }
 serde_json = { workspace = true, optional = true }
 socket2 = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "signal", "net"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "net"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.175"
 
 [lints]
 workspace = true

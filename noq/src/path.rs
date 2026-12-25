@@ -247,6 +247,7 @@ impl Path {
         let path_events = state.path_events.subscribe();
         let initial_value = state.inner.path_observed_address(self.id())?;
         Ok(AddressDiscovery::new(
+            self.conn.stable_id(),
             self.id(),
             path_events,
             initial_value,
@@ -421,6 +422,7 @@ pub struct AddressDiscovery {
 
 impl AddressDiscovery {
     pub(super) fn new(
+        stable_id: usize,
         path_id: PathId,
         mut path_events: tokio::sync::broadcast::Receiver<PathEvent>,
         initial_value: Option<SocketAddr>,
@@ -463,7 +465,10 @@ impl AddressDiscovery {
             WatchStream::from_changes(rx)
         };
 
-        runtime.spawn(Box::pin(filter));
+        runtime.spawn_task(
+            crate::runtime::TaskKind::Connection { stable_id },
+            Box::pin(filter),
+        );
         // TODO(@divma): check if there's a way to ensure the future ends. AbortHandle is not an
         // option
         Self { watcher }

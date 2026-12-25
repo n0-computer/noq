@@ -2509,3 +2509,69 @@ async fn reads_after_stop() -> TestResult {
     tokio::join!(server_task, client_task);
     Ok(())
 }
+
+#[tokio::test]
+async fn spawn_task_reports_task_kind() {
+    #[derive(Debug, Default)]
+    struct RecordingRuntime {
+        kinds: Arc<std::sync::Mutex<Vec<crate::TaskKind>>>,
+    }
+
+    impl crate::runtime::Runtime for RecordingRuntime {
+        fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
+            TokioRuntime.new_timer(t)
+        }
+
+        fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+            TokioRuntime.spawn(future);
+        }
+
+        fn spawn_task(
+            &self,
+            kind: crate::TaskKind,
+            future: Pin<Box<dyn Future<Output = ()> + Send>>,
+        ) {
+            self.kinds.lock().unwrap().push(kind);
+            TokioRuntime.spawn(future);
+        }
+
+        fn wrap_udp_socket(&self, sock: UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+            TokioRuntime.wrap_udp_socket(sock)
+        }
+    }
+
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let runtime = Arc::new(RecordingRuntime::default());
+    let endpoint = factory.endpoint_with_runtime("ep", TransportConfig::default(), runtime.clone());
+
+    let addr = endpoint.local_addr().unwrap();
+    let (client, server) = tokio::join!(
+        async { endpoint.connect(addr, "localhost").unwrap().await.unwrap() },
+        async { endpoint.accept().await.unwrap().await.unwrap() },
+    );
+    let expected_ids = [client.stable_id(), server.stable_id()];
+    drop((client, server));
+    endpoint.close(0u32.into(), b"");
+    endpoint.wait_idle().await;
+
+    let kinds = runtime.kinds.lock().unwrap();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| matches!(k, crate::TaskKind::Global { .. }))
+            .count(),
+        1
+    );
+    let conn_ids: Vec<usize> = kinds
+        .iter()
+        .filter_map(|k| match *k {
+            crate::TaskKind::Connection { stable_id, .. } => Some(stable_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(conn_ids.len(), 2);
+    for id in expected_ids {
+        assert!(conn_ids.contains(&id));
+    }
+}

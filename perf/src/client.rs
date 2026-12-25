@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
-use noq::{TokioRuntime, crypto::rustls::QuicClientConfig};
+use noq::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info};
@@ -67,7 +67,7 @@ pub struct Opt {
     common: CommonOpt,
 }
 
-pub async fn run(opt: Opt) -> Result<()> {
+pub async fn run(opt: Opt, runtime: Arc<dyn noq::Runtime>) -> Result<()> {
     let mut host_parts = opt.host.split(':');
     let host_name = host_parts.next().unwrap();
     let host_port = host_parts
@@ -101,7 +101,7 @@ pub async fn run(opt: Opt) -> Result<()> {
     let mut endpoint_cfg = noq::EndpointConfig::default();
     endpoint_cfg.max_udp_payload_size(opt.common.max_udp_payload_size)?;
 
-    let endpoint = noq::Endpoint::new(endpoint_cfg, None, socket, Arc::new(TokioRuntime))?;
+    let endpoint = noq::Endpoint::new(endpoint_cfg, None, socket, runtime)?;
 
     let default_provider = rustls::crypto::ring::default_provider();
     let provider = Arc::new(rustls::crypto::CryptoProvider {
