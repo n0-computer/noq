@@ -150,6 +150,24 @@ impl QlogSink {
         Self { stream }
     }
 
+    /// Returns `true` if events are recorded, i.e. qlog is compiled in and a stream is set up.
+    #[cfg(feature = "qlog")]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// Returns a [`QlogSentPacket`] that collects data only if this sink records.
+    pub(crate) fn sent_packet(&self) -> QlogSentPacket {
+        #[cfg(not(feature = "qlog"))]
+        return QlogSentPacket {};
+
+        #[cfg(feature = "qlog")]
+        QlogSentPacket {
+            enabled: self.is_enabled(),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn emit_connection_started(
         &self,
         now: Instant,
@@ -312,11 +330,16 @@ impl QlogSink {
     /// This function is not public: Instead, create a [`QlogSinkWithTime`] via [`Self::with_time`]
     /// and use its `emit_timer_` methods.
     #[cfg(feature = "qlog")]
+    #[inline]
     fn emit_timer(&self, timer: Timer, op: TimerOp, now: Instant) {
-        let Some(stream) = self.stream.as_ref() else {
-            return;
-        };
+        if let Some(stream) = self.stream.as_ref() {
+            Self::emit_timer_inner(stream, timer, op, now);
+        }
+    }
 
+    #[cfg(feature = "qlog")]
+    #[inline(never)]
+    fn emit_timer_inner(stream: &QlogStream, timer: Timer, op: TimerOp, now: Instant) {
         let timer_type: Option<TimerType> = match timer {
             Timer::Conn(conn_timer) => match conn_timer {
                 ConnTimer::Idle => Some(QlogTimerType::IdleTimeout.into()),
@@ -427,7 +450,11 @@ enum TimerOp {
 
 /// Info about a sent packet. Zero-sized struct if `qlog` feature is not enabled.
 #[derive(Default)]
+///
+/// Collects nothing unless created through [`QlogSink::sent_packet`] on a sink that records.
 pub(crate) struct QlogSentPacket {
+    #[cfg(feature = "qlog")]
+    enabled: bool,
     #[cfg(feature = "qlog")]
     inner: PacketSent,
 }
@@ -442,7 +469,7 @@ impl QlogSentPacket {
         path_id: PathId,
     ) {
         #[cfg(feature = "qlog")]
-        {
+        if self.enabled {
             self.inner.header.scid = header.src_cid().map(stringify_cid);
             self.inner.header.dcid = Some(stringify_cid(header.dst_cid()));
             self.inner.header.packet_number = pn;
@@ -456,13 +483,15 @@ impl QlogSentPacket {
     /// This is a no-op if the `qlog` feature is not enabled.
     pub(crate) fn frame_padding(&mut self, count: usize) {
         #[cfg(feature = "qlog")]
-        self.frame_raw(QuicFrame::Padding {
-            raw: Some(Box::new(RawInfo {
-                length: Some(count as u64),
-                payload_length: Some(count as u64),
-                data: None,
-            })),
-        });
+        if self.enabled {
+            self.frame_raw(QuicFrame::Padding {
+                raw: Some(Box::new(RawInfo {
+                    length: Some(count as u64),
+                    payload_length: Some(count as u64),
+                    data: None,
+                })),
+            });
+        }
     }
 
     /// Adds a frame by pushing a [`QuicFrame`].
@@ -478,19 +507,23 @@ impl QlogSentPacket {
     /// Finalizes the packet by setting the final packet length (after encryption).
     pub(super) fn finalize(&mut self, len: usize) {
         #[cfg(feature = "qlog")]
-        {
+        if self.enabled {
             self.inner.header.length = Some(len as u16);
         }
     }
 
     pub(crate) fn record<'a>(&mut self, frame: &EncodableFrame<'a>) {
         #[cfg(feature = "qlog")]
-        self.frame_raw(frame.to_qlog());
+        if self.enabled {
+            self.frame_raw(frame.to_qlog());
+        }
     }
 }
 
 /// Info about a received packet. Zero-sized struct if `qlog` feature is not enabled.
 pub(crate) struct QlogRecvPacket {
+    #[cfg(feature = "qlog")]
+    enabled: bool,
     #[cfg(feature = "qlog")]
     inner: PacketReceived,
     #[cfg(feature = "qlog")]
@@ -501,17 +534,22 @@ impl QlogRecvPacket {
     /// Creates a new [`QlogRecvPacket`]. Noop if `qlog` feature is not enabled.
     ///
     /// `len` is the packet's full length (before decryption).
-    pub(crate) fn new(len: usize) -> Self {
+    ///
+    /// Collects nothing if `sink` does not record.
+    pub(crate) fn new(sink: &QlogSink, len: usize) -> Self {
         #[cfg(not(feature = "qlog"))]
         let this = Self {};
 
         #[cfg(feature = "qlog")]
         let this = {
             let mut this = Self {
+                enabled: sink.is_enabled(),
                 inner: Default::default(),
                 padding: 0,
             };
-            this.inner.header.length = Some(len as u16);
+            if this.enabled {
+                this.inner.header.length = Some(len as u16);
+            }
             this
         };
 
@@ -521,7 +559,7 @@ impl QlogRecvPacket {
     /// Adds info from the packet header.
     pub(crate) fn header(&mut self, header: &Header, pn: Option<u64>, path_id: PathId) {
         #[cfg(feature = "qlog")]
-        {
+        if self.enabled {
             let is_0rtt = !header.is_1rtt();
             self.inner.header.scid = header.src_cid().map(stringify_cid);
             self.inner.header.dcid = Some(stringify_cid(header.dst_cid()));
@@ -534,7 +572,7 @@ impl QlogRecvPacket {
     /// Adds a frame.
     pub(crate) fn frame(&mut self, frame: &Frame) {
         #[cfg(feature = "qlog")]
-        {
+        if self.enabled {
             if let Frame::Padding(count) = frame {
                 self.padding += count;
             } else {
