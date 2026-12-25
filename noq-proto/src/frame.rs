@@ -222,7 +222,7 @@ pub(super) enum EncodableFrame<'a> {
 }
 
 impl<'a> EncodableFrame<'a> {
-    /// Whether this is an ACK-eliciting frame.
+    /// Whether this frame elicits an ACK. Keep in sync with [`Frame::is_ack_eliciting`].
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         match self {
             EncodableFrame::PathAck(_) | EncodableFrame::Ack(_) | EncodableFrame::Close(_) => false,
@@ -520,6 +520,7 @@ impl Frame {
         }
     }
 
+    /// Whether this frame elicits an ACK. Keep in sync with [`EncodableFrame::is_ack_eliciting`].
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(
             *self,
@@ -1075,6 +1076,12 @@ impl<'a> PathAckEncoder<'a> {
             false => FrameType::PathAck,
         }
     }
+
+    pub(crate) fn size(&self) -> usize {
+        self.get_type().size()
+            + self.path_id.size()
+            + ack_fields_size(self.delay, self.ranges, self.ecn)
+    }
 }
 
 impl<'a> Encodable for PathAckEncoder<'a> {
@@ -1188,6 +1195,31 @@ impl<'a> AckEncoder<'a> {
             false => FrameType::Ack,
         }
     }
+
+    pub(crate) fn size(&self) -> usize {
+        self.get_type().size() + ack_fields_size(self.delay, self.ranges, self.ecn)
+    }
+}
+
+/// Encoded size of the fields common to ACK and PATH_ACK
+fn ack_fields_size(delay: u64, ranges: &ArrayRangeSet, ecn: Option<&EcnCounts>) -> usize {
+    let mut rest = ranges.iter().rev();
+    let first = rest.next().expect("ACK must contain at least one range");
+    // ACK Range Count excludes the first range.
+    let mut size = VarInt(first.end - 1).size()
+        + VarInt(delay).size()
+        + VarInt(ranges.range_count() as u64 - 1).size()
+        + VarInt(first.end - first.start - 1).size();
+    let mut prev = first.start;
+    for block in rest {
+        // Gap and range lengths are zero-based on the wire.
+        size += VarInt(prev - block.end - 1).size() + VarInt(block.end - block.start - 1).size();
+        prev = block.start;
+    }
+    if let Some(ecn) = ecn {
+        size += VarInt(ecn.ect0).size() + VarInt(ecn.ect1).size() + VarInt(ecn.ce).size();
+    }
+    size
 }
 
 impl<'a> Encodable for AckEncoder<'a> {
@@ -2651,6 +2683,39 @@ mod test {
                 assert_eq!(ack.ecn, None);
             }
             ref x => panic!("incorrect frame {x:?}"),
+        }
+    }
+
+    #[test]
+    fn ack_size_is_exact() {
+        let ecn = EcnCounts {
+            ect0: 1 << 61,
+            ect1: 1 << 20,
+            ce: 70,
+        };
+        let wide_ecn = EcnCounts {
+            ect0: 1 << 61,
+            ect1: 1 << 61,
+            ce: 1 << 61,
+        };
+        // Vary the varint widths of path IDs, delays, ranges and gaps.
+        for (path, delay, stride) in [(PathId(300), 5, 1000), (PathId::MAX, 1 << 61, 1 << 40)] {
+            let mut ranges = ArrayRangeSet::new();
+            for i in 0..100u64 {
+                let start = i * i * stride;
+                ranges.insert(start..start + i + 1);
+                for counts in [None, Some(&ecn), Some(&wide_ecn)] {
+                    let mut buf = Vec::new();
+                    let ack = Ack::encoder(delay, &ranges, counts);
+                    ack.encode(&mut buf);
+                    assert_eq!(ack.size(), buf.len());
+
+                    buf.clear();
+                    let path_ack = PathAck::encoder(path, delay, &ranges, counts);
+                    path_ack.encode(&mut buf);
+                    assert_eq!(path_ack.size(), buf.len());
+                }
+            }
         }
     }
 

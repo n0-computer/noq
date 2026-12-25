@@ -337,7 +337,7 @@ impl PacketNumberSpace {
     }
 
     #[cfg(test)]
-    fn new_deterministic(now: Instant, space: SpaceId) -> Self {
+    pub(super) fn new_deterministic(now: Instant, space: SpaceId) -> Self {
         let pn_filter = match space {
             SpaceId::Initial | SpaceId::Handshake => None,
             SpaceId::Data => Some(PacketNumberFilter::disabled()),
@@ -1164,6 +1164,8 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
+    /// Largest pending ack-eliciting packet and earliest time to bundle its ACK
+    next_bundle: Option<(u64, Instant)>,
 }
 
 impl PendingAcks {
@@ -1179,6 +1181,7 @@ impl PendingAcks {
             largest_packet: Default::default(),
             largest_ack_eliciting_packet: Default::default(),
             largest_acked: Default::default(),
+            next_bundle: None,
         }
     }
 
@@ -1212,6 +1215,12 @@ impl PendingAcks {
         self.immediate_ack_required && !self.ranges.is_empty()
     }
 
+    /// Whether we can include an ACK in a packet we're already sending
+    pub(super) fn can_bundle(&self, now: Instant) -> bool {
+        self.next_bundle
+            .is_some_and(|(pn, at)| at <= now && self.ranges.contains(pn))
+    }
+
     /// Returns the delay since the packet with the largest packet number was received
     pub(super) fn ack_delay(&self, now: Instant) -> Duration {
         self.largest_packet
@@ -1233,9 +1242,13 @@ impl PendingAcks {
             return false;
         }
 
-        let prev_largest_ack_eliciting = self.largest_ack_eliciting_packet.unwrap_or(0);
+        // A new ack-eliciting packet ends the wait to bundle again.
+        let (largest, at) = self.next_bundle.get_or_insert((packet_number, now));
+        *largest = (*largest).max(packet_number);
+        *at = now;
 
         // Track largest ack-eliciting packet
+        let prev_largest_ack_eliciting = self.largest_ack_eliciting_packet.unwrap_or(0);
         self.largest_ack_eliciting_packet = self
             .largest_ack_eliciting_packet
             .map(|pn| pn.max(packet_number))
@@ -1296,24 +1309,18 @@ impl PendingAcks {
         }
     }
 
-    /// Should be called whenever ACKs have been sent
+    /// Record that we sent an ACK covering all pending ranges
     ///
-    /// This will suppress sending further ACKs until additional ACK eliciting frames arrive
-    pub(super) fn acks_sent(&mut self) {
-        // It is possible (though unlikely) that the ACKs we just sent do not cover all the
-        // ACK-eliciting packets we have received (e.g. if there is not enough room in the packet to
-        // fit all the ranges). To keep things simple, however, we assume they do. If there are
-        // indeed some ACKs that weren't covered, the packets might be ACKed later anyway, because
-        // they are still contained in `self.ranges`. If we somehow fail to send the ACKs at a later
-        // moment, the peer will assume the packets got lost and will retransmit their frames in a
-        // new packet, which is suboptimal, because we already received them. Our assumption here is
-        // that simplicity results in code that is more performant, even in the presence of
-        // occasional redundant retransmits.
+    /// Keep the ranges in case this ACK is lost.
+    pub(super) fn acks_sent(&mut self, now: Instant, rebundle_after: Duration) {
         self.immediate_ack_required = false;
         self.ack_eliciting_since_last_ack_sent = 0;
         self.non_ack_eliciting_since_last_ack_sent = 0;
         self.earliest_ack_eliciting_since_last_ack_sent = None;
         self.largest_acked = self.largest_ack_eliciting_packet;
+        if let Some((_, at)) = &mut self.next_bundle {
+            *at = now + rebundle_after;
+        }
     }
 
     /// Insert one packet that needs to be acknowledged
@@ -1332,6 +1339,9 @@ impl PendingAcks {
     /// Remove ACKs of packets numbered at or below `max` from the set of pending ACKs
     pub(super) fn subtract_below(&mut self, max: u64) {
         self.ranges.remove(0..(max + 1));
+        if self.next_bundle.is_some_and(|(pn, _)| pn <= max) {
+            self.next_bundle = None;
+        }
     }
 
     /// Returns the set of currently pending ACK ranges
@@ -1582,6 +1592,35 @@ mod test {
         // Can send ACK after max_ack_delay exceeded
         acks.set_immediate_ack_required();
         assert!(acks.can_send());
+    }
+
+    #[test]
+    fn ack_only_packets_do_not_extend_bundling() {
+        let mut acks = PendingAcks::new();
+        acks.reordering_threshold = 0;
+        let mut dedup = Dedup::new();
+        let now = Instant::now();
+        let delay = Duration::from_millis(25);
+
+        dedup.insert(1);
+        acks.insert_one(1, now);
+        acks.packet_received(now, 1, true, &dedup);
+        acks.acks_sent(now, delay);
+        assert!(!acks.can_bundle(now));
+        assert!(acks.can_bundle(now + delay));
+
+        // The peer acknowledges our ACK in an ACK-only packet.
+        dedup.insert(2);
+        acks.insert_one(2, now + delay);
+        acks.subtract_below(1);
+        acks.packet_received(now + delay, 2, false, &dedup);
+        assert!(!acks.can_bundle(now + delay));
+
+        // A late packet can still need an ACK even after a higher one was confirmed.
+        dedup.insert(0);
+        acks.insert_one(0, now + delay);
+        acks.packet_received(now + delay, 0, true, &dedup);
+        assert!(acks.can_bundle(now + delay));
     }
 
     #[test]

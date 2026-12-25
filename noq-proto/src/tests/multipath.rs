@@ -5,6 +5,7 @@ use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
 use std::dbg;
 
 use assert_matches::assert_matches;
+use bytes::Bytes;
 use testresult::TestResult;
 use tracing::info;
 
@@ -90,6 +91,49 @@ fn path_acks() {
     let stats = pair.stats(Client);
     assert!(stats.frame_rx.path_acks > 0);
     assert!(stats.frame_tx.path_acks > 0);
+}
+
+#[test]
+fn path_ack_bundled_with_datagram() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .with_deterministic_pns();
+    // With this seed, path 1 would normally skip a packet number just before the DATAGRAM.
+    builder.client_endpoint_cfg.rng_seed(Some([54; 32]));
+    let mut pair = builder.connect();
+
+    // Send the datagram on path 1 so the server has to bundle a PATH_ACK for it.
+    pair.set_path_status(Client, PathId::ZERO, PathStatus::Backup)?;
+    let server_addr = pair.routes.public_server_addr();
+    let path_1 = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+
+    pair.datagrams(Client).send(Bytes::new(), false)?;
+    pair.drive_client();
+    pair.drive_server();
+    let timer = Timer::PerPath(path_1, PathTimer::MaxAckDelay);
+    assert!(pair.conn(Server).timer_pending(timer).is_some());
+
+    let before = pair.stats(Server);
+    pair.datagrams(Server).send(Bytes::new(), false)?;
+    pair.drive_server();
+    let after = pair.stats(Server);
+    assert_eq!(after.frame_tx.path_acks, before.frame_tx.path_acks + 1);
+    assert_eq!(after.udp_tx.datagrams, before.udp_tx.datagrams + 1);
+    assert!(pair.conn(Server).timer_pending(timer).is_none());
+
+    pair.datagrams(Server).send(Bytes::new(), false)?;
+    pair.drive_server();
+    assert_eq!(
+        pair.stats(Server).frame_tx.path_acks,
+        after.frame_tx.path_acks
+    );
+    Ok(())
 }
 
 #[test]
@@ -186,9 +230,10 @@ fn multipath_cid_rotation() {
         })
         .connect();
 
+    // CID lifetimes start during the handshake. A delayed ACK can advance the clock in connect().
     let mut round: u64 = 1;
-    let mut stop = pair.time;
-    let end = pair.time + 5 * CID_TIMEOUT;
+    let mut stop = pair.epoch;
+    let end = pair.epoch + 5 * CID_TIMEOUT;
 
     let mut active_cid_num = CidQueue::LEN as u64 + 1;
     active_cid_num = active_cid_num.min(LOCAL_CID_COUNT);
@@ -2517,11 +2562,11 @@ fn path_open_challenge_lost() -> TestResult {
     info!("dropping client's packet");
     pair.server.inbound.clear();
 
+    // A PTO can wake the client before the challenge timer fires.
+    let retry = Timer::PerPath(path_id, PathTimer::PathChallengeLost);
+
     // Drop the 2nd PATH_CHALLENGE
-    pair.time = pair
-        .client
-        .next_wakeup()
-        .expect("couldn't drive client forward");
+    pair.time = pair.conn(Client).timer_pending(retry).unwrap();
     info!("advancing to {:?} for client", pair.time - pair.epoch);
     let second_challenge = pair.time;
     pair.drive_client();
@@ -2532,10 +2577,7 @@ fn path_open_challenge_lost() -> TestResult {
     pair.server.inbound.clear();
 
     // Send the 3rd PATH_CHALLENGE
-    pair.time = pair
-        .client
-        .next_wakeup()
-        .expect("couldn't drive client forward");
+    pair.time = pair.conn(Client).timer_pending(retry).unwrap();
     info!("advancing to {:?} for client", pair.time - pair.epoch);
     let third_challenge = pair.time;
     pair.drive_client();
