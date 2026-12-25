@@ -1,7 +1,7 @@
 use alloc::collections::BinaryHeap;
+use core::cmp::Ordering;
 use core::ops::{Deref, DerefMut};
 use std::io;
-use core::cmp::Ordering;
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -405,7 +405,12 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(ClosedStream { _private: () })?;
 
-        stream.priority = priority;
+        if stream.priority != priority {
+            stream.priority = priority;
+            self.state
+                .pending
+                .requeue_pending(self.id, priority, stream.incremental);
+        }
         Ok(())
     }
 
@@ -464,8 +469,7 @@ impl<'a> SendStream<'a> {
     /// while non-incremental streams are scheduled without interleaving. Non-incremental streams
     /// are sent before incremental ones when the priority is tied. Among non-incremental streams,
     /// lower stream IDs are favored. The default incremental value (`true`) can be changed with
-    /// [`TransportConfig::send_fairness`]. Changing the incrementality of a stream with pending
-    /// data may only take effect after that data has been transmitted.
+    /// [`TransportConfig::send_fairness`].
     ///
     /// # Panics
     ///
@@ -482,7 +486,12 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data, incremental))
             .ok_or(ClosedStream { _private: () })?;
 
-        stream.incremental = incremental;
+        if stream.incremental != incremental {
+            stream.incremental = incremental;
+            self.state
+                .pending
+                .requeue_pending(self.id, stream.priority, incremental);
+        }
         Ok(())
     }
 
@@ -632,6 +641,22 @@ impl PendingStreamsQueue {
             }
         });
         self.queue_mut(new_affinity).extend(moved);
+    }
+
+    /// Requeues a stream with the currently set priority and incremental bit.
+    ///
+    /// Does nothing if the stream is not queued. The stream will lose it's recency value
+    /// and get a new one.
+    fn requeue_pending(&mut self, id: StreamId, priority: i32, incremental: bool) {
+        let Some(&sticky) = self.affinities.get(&StreamIdKey(id)) else {
+            return;
+        };
+        self.remove(id);
+        let affinity = match sticky {
+            None => StreamAffinity::Any,
+            Some(path) => StreamAffinity::Sticky(path),
+        };
+        self.push_pending(id, priority, incremental, affinity);
     }
 
     fn queue_mut(&mut self, sticky: Option<PathId>) -> PendingQueueMut<'_> {
